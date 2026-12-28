@@ -400,11 +400,13 @@ struct FakeSettingsRow {
     uint8_t pad4[0x10]{};
     uint8_t checked = 0;
     uint8_t default_value = 0;
+    uint8_t pad5[0x16]{};
 };
 static_assert(offsetof(FakeSettingsRow, label) == 0x1c);
 static_assert(offsetof(FakeSettingsRow, visibility) == 0x38);
 static_assert(offsetof(FakeSettingsRow, reference) == 0x40);
 static_assert(offsetof(FakeSettingsRow, checked) == 0x68);
+static_assert(sizeof(FakeSettingsRow) == 0x80);
 
 struct FakeSettingsSection {
     uint32_t room = 0;
@@ -632,8 +634,12 @@ void fake_settings_row_refresh(void* object)
 
 bool fake_settings_row_visibility(void* object)
 {
-    static_cast<FakeSettingsRow*>(object)->visibility = 0u;
-    return true;
+    // The title derives this from the field the row is bound to, so a copy
+    // takes the condition of the stock row it was made from.
+    auto& row = *static_cast<FakeSettingsRow*>(object);
+    const auto* const field = static_cast<const FakeSettingsRow*>(row.reference.field);
+    row.visibility = field ? field->visibility : 0u;
+    return row.visibility != 2u;
 }
 
 void fake_settings_value_change(void*, void*)
@@ -5052,6 +5058,477 @@ bool test_settings_display(std::size_t requested, std::size_t available)
     CHECK(game_ui_settings_section_count(&list, &list.selectable) == 14);
     CHECK(list.selectable == 12u && sections[1].count == 0u);
     CHECK(!sections[1].visible && shaders == 0u);
+    return true;
+}
+
+// Gameplay has no Visual effects section, and its first switch is hidden on
+// Stand-ins for the title's shared selector methods and its field notifier.
+struct SettingsNotify {
+    std::size_t offset;
+    uint32_t value;
+    uint32_t property;
+};
+std::vector<SettingsNotify> g_settings_notifies;
+uint32_t& settings_word(void* row, std::size_t offset)
+{
+    return *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(row) + offset);
+}
+void fake_settings_choice_refresh(void* object)
+{
+    auto& row = *static_cast<FakeSettingsRow*>(object);
+    settings_word(object, 0x68) = *row.reference.value; // one byte wide, as an enum may be
+    settings_word(object, 0x70) = 5u;                   // the lent field's own limits
+    settings_word(object, 0x7c) = 5u;
+}
+void fake_settings_choice_update(void* object, void*)
+{
+    settings_word(object, 0x68) = *static_cast<FakeSettingsRow*>(object)->reference.value;
+}
+void* g_settings_notify_row = nullptr;
+void fake_settings_field_notify(void* field, uint32_t value, void* path, uint32_t property)
+{
+    auto& word = *static_cast<uint32_t*>(field);
+    if (word == value || !path)
+        return;
+    word = value;
+    g_settings_notifies.push_back(
+        {static_cast<std::size_t>(static_cast<uint8_t*>(field) -
+                                  static_cast<uint8_t*>(g_settings_notify_row)),
+         value, property});
+}
+
+// The title's own step after a change: update every row of the open tab.
+FakeSettingsSection* g_settings_page_sections = nullptr;
+int g_settings_row_updates = 0;
+int g_settings_path = 0;
+void fake_settings_rows_update(void*)
+{
+    ++g_settings_row_updates;
+    void* const row = g_settings_page_sections[1].rows[0];
+    const auto* const methods = *static_cast<void* const* const*>(row);
+    reinterpret_cast<void (*)(void*, void*)>(methods[9])(row, &g_settings_path);
+}
+
+// The title's own copy of the selected row's description into the page.
+std::string g_settings_pane;
+void* g_settings_details_page = nullptr;
+void fake_settings_details(void* page)
+{
+    g_settings_details_page = page;
+    g_settings_pane =
+        settings_text(static_cast<FakeSettingsRow*>(g_settings_page_sections[1].rows[0])->help);
+}
+
+bool test_settings_choice_row()
+{
+    reset_fake();
+    game_ui_text_reset();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.settings_symbols_ok = true;
+    runtime.settings_tab = 0xBD09C566u;
+    // The stock class table sits at image_base + 0x61CAF40, class information before it.
+    std::array<void*, 13> stock_class{};
+    for (std::size_t i = 0; i < stock_class.size(); ++i)
+        stock_class[i] = reinterpret_cast<void*>(0x1000u + i);
+    runtime.image_base = reinterpret_cast<uint64_t>(&stock_class[1]) - 0x61CAF40u;
+    game_ui_set_settings_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    game_ui_settings_hook_install(
+        reinterpret_cast<void*>(&fake_settings_count),
+        reinterpret_cast<void*>(&fake_settings_value_change));
+
+    uint32_t section = 0u;
+    uint32_t id = 0u;
+    const char* const names[]{"Off", "Portraits", "Full"};
+    const char* const helps[]{"No framing.", "Frame portraits.", "Frame every shot."};
+    CHECK(api->settings_section_add(api->ctx, "Photo mode", &section) == VISE_OK);
+    CHECK(api->settings_choice_add(api->ctx, section, "Photo mode", names, helps, 3u, 1, &id) ==
+          VISE_ERR_NOT_SUPPORTED); // selector methods not verified
+    runtime.settings_choice_ok = true;
+    runtime.game.settings_choice_refresh = &fake_settings_choice_refresh;
+    runtime.game.settings_choice_update = &fake_settings_choice_update;
+    runtime.game.settings_field_notify = &fake_settings_field_notify;
+    runtime.game.settings_rows_update = &fake_settings_rows_update;
+    runtime.game.settings_details = &fake_settings_details;
+    CHECK(api->settings_choice_add(api->ctx, section, "x", names, helps, 1u, 0, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->settings_choice_add(api->ctx, section, "x", names, helps, 5u, 0, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->settings_choice_add(api->ctx, section, "x", names, helps, 3u, 3, &id) == VISE_ERR_INVALID_ARG);
+    CHECK(api->settings_choice_add(api->ctx, section, "Photo mode", names, helps, 3u, 1, &id) == VISE_OK);
+
+    // A hidden stock selector is a fine lender. Its own note and value must not carry over.
+    FakeSettingsRow stock{};
+    uint8_t stock_value = 2u;
+    void* items[]{&stock};
+    stock.vtable = &stock_class[1];
+    stock.visibility = 2u;
+    stock.help = 0x1234u;
+    stock.reference = {&stock, nullptr, &stock_value};
+    FakeSettingsSection sections[2]{};
+    sections[0] = {1u, 1u, items, 0u, 0u, 0u};
+    FakeSettingsList list{};
+    list.sections = sections;
+    list.count = 1u;
+    list.tab = 0xBD09C566u;
+    settings_word(&g_ps.settings_pool[0], 0x24) = 0x8B288ECAu;
+    (void)game_ui_settings_section_count(&list, &list.selectable);
+    CHECK(sections[1].count == 1u && sections[1].visible);
+    auto* const row = static_cast<FakeSettingsRow*>(sections[1].rows[0]);
+    CHECK(row->visibility == 0u && settings_text(row->label) == "Photo mode: Portraits");
+    CHECK(settings_word(row, 0x24) == 0u && settings_word(row, 0x34) == 0xE87016BDu);
+    CHECK(settings_word(row, 0x58) == 0x471B54F1u); // a list the title has, never a text of ours
+    CHECK(settings_text(row->help) == "Frame portraits.");
+    CHECK(settings_word(row, 0x68) == 1u && settings_word(row, 0x6c) == 0u &&
+          settings_word(row, 0x70) == 2u && settings_word(row, 0x78) == 1u &&
+          settings_word(row, 0x7c) == 2u);
+
+    // The row keeps every stock method except refresh and update.
+    auto* const* const methods = static_cast<void* const*>(row->vtable);
+    CHECK(row->vtable != stock.vtable && stock.vtable == &stock_class[1]);
+    for (int i = -1; i < 12; ++i)
+        CHECK((methods[i] == stock_class[static_cast<std::size_t>(i + 1)]) == (i < 7 || i > 9));
+
+    // Selecting another option writes the value, reports it, then the list refresh updates the page.
+    const auto update = reinterpret_cast<void (*)(void*, void*)>(methods[9]);
+    g_settings_page_sections = sections;
+    g_settings_row_updates = 0;
+    int page = 0;
+    int updates = 0;
+    int path = 0;
+    g_settings_notify_row = row;
+    g_settings_notifies.clear();
+    update(row, &path);
+    CHECK(g_settings_notifies.empty());
+    int32_t value = -1;
+    int32_t changed = -1;
+    for (const int choice : {2, 0, 1}) {
+        g_settings_notifies.clear();
+        *row->reference.value = static_cast<uint8_t>(choice);
+        g_settings_pane.clear();
+        game_ui_settings_value_change(&page, row->reference.value);
+        // The pane shows the new option's description without leaving the row.
+        CHECK(g_settings_details_page == &page && g_settings_pane == helps[choice]);
+        CHECK(g_settings_row_updates == ++updates); // ours to ask for: the title's change handler is skipped
+        CHECK(settings_text(row->label) == std::string("Photo mode: ") + names[choice]);
+        CHECK(settings_word(row, 0x58) == 0x471B54F1u);
+        CHECK(settings_text(row->help) == helps[choice]);
+        CHECK(g_settings_notifies.size() == 2u);
+        CHECK(g_settings_notifies[0].offset == 0x1Cu && g_settings_notifies[0].property == 0xACEC22BEu);
+        CHECK(g_settings_notifies[1].offset == 0x20u && g_settings_notifies[1].property == 0x2A6B6DFEu);
+        CHECK(api->settings_row_poll(api->ctx, id, &value, &changed) == VISE_OK);
+        CHECK(value == choice && changed == 1);
+        CHECK(api->settings_row_poll(api->ctx, id, &value, &changed) == VISE_OK && changed == 0);
+    }
+    CHECK(stock_value == 2u && stock.help == 0x1234u && g_ps.settings_original_changes == 0);
+
+    CHECK(api->settings_row_set(api->ctx, id, 2) == VISE_OK);
+    CHECK(api->settings_row_set(api->ctx, id, 3) == VISE_ERR_INVALID_ARG);
+    CHECK(api->settings_row_set(api->ctx, 77u, 0) == VISE_ERR_NOT_FOUND);
+    CHECK(api->settings_row_poll(api->ctx, id, &value, &changed) == VISE_OK && value == 2 && changed == 0);
+    update(row, &path);
+    CHECK(settings_text(row->label) == "Photo mode: Full");
+
+    // A row still on screen after removal keeps its last words and touches nothing.
+    CHECK(api->settings_row_remove(api->ctx, id) == VISE_OK);
+    g_settings_notifies.clear();
+    update(row, &path);
+    CHECK(g_settings_notifies.empty());
+    return true;
+}
+
+// A full page: eight selectors with two or three choices keep their order, and a change reaches its own row only.
+bool test_settings_choice_page()
+{
+    reset_fake();
+    game_ui_text_reset();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.settings_symbols_ok = true;
+    runtime.settings_choice_ok = true;
+    runtime.settings_tab = 0xBD09C566u;
+    std::array<void*, 13> stock_class{};
+    for (std::size_t i = 0; i < stock_class.size(); ++i)
+        stock_class[i] = reinterpret_cast<void*>(0x1000u + i);
+    runtime.image_base = reinterpret_cast<uint64_t>(&stock_class[1]) - 0x61CAF40u;
+    runtime.game.settings_choice_refresh = &fake_settings_choice_refresh;
+    runtime.game.settings_choice_update = &fake_settings_choice_update;
+    runtime.game.settings_field_notify = &fake_settings_field_notify;
+    game_ui_set_settings_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    game_ui_settings_hook_install(
+        reinterpret_cast<void*>(&fake_settings_count),
+        reinterpret_cast<void*>(&fake_settings_value_change));
+
+    uint32_t section = 0u;
+    std::array<uint32_t, 8> ids{};
+    const char* const options[]{"One", "Two", "Three"};
+    CHECK(api->settings_section_add(api->ctx, "Full page", &section) == VISE_OK);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const std::string label = "Row " + std::to_string(i);
+        CHECK(api->settings_choice_add(api->ctx, section, label.c_str(), options, options, i % 2 ? 2u : 3u, 0, &ids[i]) == VISE_OK);
+    }
+    uint32_t extra = 0u;
+    CHECK(api->settings_choice_add(api->ctx, section, "Ninth", options, options, 2u, 0, &extra) == VISE_ERR_OUT_OF_MEMORY);
+
+    FakeSettingsRow stock{};
+    uint8_t stock_value = 2u;
+    void* items[]{&stock};
+    stock.vtable = &stock_class[1];
+    stock.reference = {&stock, nullptr, &stock_value};
+    FakeSettingsSection sections[2]{};
+    sections[0] = {1u, 1u, items, 0u, 0u, 0u};
+    FakeSettingsList list{};
+    list.sections = sections;
+    list.count = 1u;
+    list.tab = 0xBD09C566u;
+    (void)game_ui_settings_section_count(&list, &list.selectable);
+    CHECK(sections[1].count == ids.size() && sections[1].visible);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto* const row = static_cast<FakeSettingsRow*>(sections[1].rows[i]);
+        CHECK(settings_text(row->label) == "Row " + std::to_string(i) + ": One");
+        CHECK(row->priority == ids.size() - i && row->visibility == 0u);
+    }
+    auto* const sixth = static_cast<FakeSettingsRow*>(sections[1].rows[5]);
+    *sixth->reference.value = 1u;
+    int page = 0;
+    game_ui_settings_value_change(&page, sixth->reference.value);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        int32_t value = -1;
+        int32_t changed = -1;
+        CHECK(api->settings_row_poll(api->ctx, ids[i], &value, &changed) == VISE_OK);
+        CHECK(value == (i == 5u ? 1 : 0) && changed == (i == 5u ? 1 : 0));
+    }
+
+    // Row 1 needs row 0 on its second or third choice, row 3 also needs row 2 on its third.
+    const auto grey = [&](std::size_t i) {
+        void* const row = sections[1].rows[i];
+        int path = 0;
+        const auto* const methods = *static_cast<void* const* const*>(row);
+        reinterpret_cast<void (*)(void*, void*)>(methods[9])(row, &path); // the title's list refresh
+        return static_cast<int>(static_cast<FakeSettingsRow*>(row)->visibility & 0xFFu);
+    };
+    const auto choose = [&](std::size_t i, uint8_t choice) {
+        auto* const row = static_cast<FakeSettingsRow*>(sections[1].rows[i]);
+        *row->reference.value = choice;
+        game_ui_settings_value_change(&page, row->reference.value);
+    };
+    CHECK(api->settings_row_needs(api->ctx, ids[1], ids[1], 1u) == VISE_ERR_INVALID_ARG);
+    CHECK(api->settings_row_needs(api->ctx, ids[1], 77u, 1u) == VISE_ERR_NOT_FOUND);
+    CHECK(api->settings_row_needs(api->ctx, ids[1], ids[0], 6u) == VISE_OK);
+    CHECK(api->settings_row_needs(api->ctx, ids[3], ids[0], 6u) == VISE_OK);
+    CHECK(api->settings_row_needs(api->ctx, ids[3], ids[2], 4u) == VISE_OK);
+    CHECK(api->settings_row_needs(api->ctx, ids[3], ids[4], 1u) == VISE_ERR_OUT_OF_MEMORY);
+    CHECK(grey(0) == 0 && grey(1) == 1 && grey(2) == 0 && grey(3) == 1);
+    choose(0, 1u);
+    CHECK(grey(1) == 0 && grey(3) == 1);
+    choose(2, 2u);
+    CHECK(grey(3) == 0);
+    choose(0, 0u);
+    CHECK(grey(1) == 1 && grey(3) == 1 && grey(2) == 0);
+    int32_t kept = -1;
+    int32_t moved = -1;
+    CHECK(api->settings_row_poll(api->ctx, ids[2], &kept, &moved) == VISE_OK && kept == 2);
+    CHECK(api->settings_row_remove(api->ctx, ids[0]) == VISE_OK);
+    CHECK(grey(1) == 0 && grey(3) == 0); // nothing left to wait for
+    return true;
+}
+
+int g_settings_page_refreshes = 0;
+void fake_settings_page_refresh(void*)
+{
+    ++g_settings_page_refreshes;
+}
+
+void fake_settings_switch_update(void* object, void*)
+{
+    auto& row = *static_cast<FakeSettingsRow*>(object);
+    row.checked = *row.reference.value;
+}
+
+// Options named Off and On use the title's switch next to a four-option selector: its own words and
+// template, one description per state, and greying that follows the selector.
+bool test_settings_choice_switch()
+{
+    reset_fake();
+    game_ui_text_reset();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.settings_symbols_ok = true;
+    runtime.settings_choice_ok = true;
+    runtime.settings_tab = 0xBD09C566u;
+    // Switch class table at 0x61CAE80, selector class table 24 slots later at 0x61CAF40.
+    std::array<void*, 38> classes{};
+    for (std::size_t i = 0; i < classes.size(); ++i)
+        classes[i] = reinterpret_cast<void*>(0x1000u + i);
+    runtime.image_base = reinterpret_cast<uint64_t>(&classes[1]) - 0x61CAE80u;
+    runtime.game.settings_choice_refresh = &fake_settings_choice_refresh;
+    runtime.game.settings_choice_update = &fake_settings_choice_update;
+    runtime.game.settings_switch_update = &fake_settings_switch_update;
+    runtime.game.settings_page_refresh = &fake_settings_page_refresh;
+    g_settings_page_refreshes = 0;
+    runtime.game.settings_field_notify = &fake_settings_field_notify;
+    game_ui_set_settings_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    game_ui_settings_hook_install(
+        reinterpret_cast<void*>(&fake_settings_count),
+        reinterpret_cast<void*>(&fake_settings_value_change));
+    uint32_t section = 0u;
+    uint32_t cover = 0u;
+    uint32_t strict = 0u;
+    uint32_t dress = 0u;
+    const char* const covers[]{"Off", "Blur", "Frame", "Portrait"};
+    const char* const states[]{"Off", "On"};
+    const char* const helps[]{"It is off.", "It is on."};
+    CHECK(api->settings_section_add(api->ctx, "Photo Mode", &section) == VISE_OK);
+    CHECK(api->settings_choice_add(api->ctx, section, "Coverage", covers, covers, 4u, 3, &cover) == VISE_OK);
+    CHECK(api->settings_choice_add(api->ctx, section, "Strict Mode", states, helps, 2u, 1, &strict) == VISE_OK);
+    CHECK(api->settings_row_needs(api->ctx, strict, cover, 0xEu) == VISE_OK);
+    CHECK(api->settings_choice_add(api->ctx, section, "Show subject names", states, helps, 2u, 1, &dress) == VISE_OK);
+    CHECK(api->settings_row_needs(api->ctx, dress, cover, VISE_SETTINGS_NEED_HIDE) == VISE_ERR_INVALID_ARG);
+    CHECK(api->settings_row_needs(api->ctx, dress, cover, 0xCu | VISE_SETTINGS_NEED_HIDE) == VISE_OK);
+
+    std::array<FakeSettingsRow, 2> stock{};
+    std::array<uint8_t, 2> values{};
+    std::array<void*, 2> items{&stock[0], &stock[1]};
+    stock[0].vtable = &classes[1];
+    stock[1].vtable = &classes[25];
+    for (std::size_t i = 0; i < stock.size(); ++i)
+        stock[i].reference = {&stock[i], nullptr, &values[i]};
+    FakeSettingsSection sections[2]{};
+    sections[0] = {2u, 2u, items.data(), 0u, 0u, 0u};
+    FakeSettingsList list{};
+    list.sections = sections;
+    list.count = 1u;
+    list.tab = 0xBD09C566u;
+    (void)game_ui_settings_section_count(&list, &list.selectable);
+    CHECK(sections[1].count == 3u);
+    auto* const hiding = static_cast<FakeSettingsRow*>(sections[1].rows[2]);
+    CHECK((hiding->visibility & 0xFFu) == 0u);
+    g_settings_page_sections = sections;
+    runtime.game.settings_rows_update = &fake_settings_rows_update;
+    auto* const selector = static_cast<FakeSettingsRow*>(sections[1].rows[0]);
+    auto* const toggle = static_cast<FakeSettingsRow*>(sections[1].rows[1]);
+    CHECK(settings_text(selector->label) == "Coverage: Portrait" && settings_word(selector, 0x7c) == 3u);
+    CHECK(settings_text(toggle->label) == "Strict Mode" && settings_text(toggle->help) == "It is on.");
+    CHECK(settings_word(toggle, 0x58) == 0x471B54F1u && settings_word(toggle, 0x34) == 0x21FD55A2u);
+    CHECK(toggle->checked == 1u && (toggle->visibility & 0xFFu) == 0u);
+    auto* const* const methods = static_cast<void* const*>(toggle->vtable);
+    for (int i = -1; i < 12; ++i)
+        CHECK((methods[i] == classes[static_cast<std::size_t>(i + 1)]) == (i < 7 || i > 9));
+
+    int page = 0;
+    int path = 0;
+    const auto refresh_rows = [&] {
+        for (auto* const row : {selector, toggle})
+            reinterpret_cast<void (*)(void*, void*)>((*reinterpret_cast<void* const* const*>(row))[9])(row, &path);
+    };
+    *toggle->reference.value = 0u;
+    game_ui_settings_value_change(&page, toggle->reference.value);
+    refresh_rows();
+    CHECK(toggle->checked == 0u && settings_text(toggle->help) == "It is off.");
+    int32_t value = -1;
+    int32_t changed = -1;
+    CHECK(api->settings_row_poll(api->ctx, strict, &value, &changed) == VISE_OK && value == 0 && changed == 1);
+    *selector->reference.value = 0u;
+    game_ui_settings_value_change(&page, selector->reference.value);
+    refresh_rows();
+    CHECK((toggle->visibility & 0xFFu) == 1u && settings_text(selector->label) == "Coverage: Off");
+    CHECK(g_settings_page_refreshes == 2);
+    // The title's own layout pass asks every row, without an update first.
+    const auto shown = [](FakeSettingsRow* row) {
+        return reinterpret_cast<bool (*)(void*)>((*reinterpret_cast<void* const* const*>(row))[8])(row);
+    };
+    CHECK(!shown(hiding) && (hiding->visibility & 0xFFu) == 2u && shown(toggle) && shown(selector));
+    // Repeated changes on the same menu visit must trigger a full redraw in both directions.
+    // Query visibility before the next widget update, as the native layout pass does.
+    int refreshes = g_settings_page_refreshes;
+    for (const unsigned option : {1u, 2u, 3u, 1u, 2u, 0u, 3u, 1u}) {
+        *selector->reference.value = static_cast<uint8_t>(option);
+        game_ui_settings_value_change(&page, selector->reference.value);
+        ++refreshes;
+        CHECK(g_settings_page_refreshes == refreshes);
+        CHECK(shown(selector) && shown(toggle));
+        CHECK((toggle->visibility & 0xFFu) == (option == 0u ? 1u : 0u));
+        CHECK(shown(hiding) == (option >= 2u));
+        CHECK((hiding->visibility & 0xFFu) == (option >= 2u ? 0u : 2u));
+        refresh_rows();
+        CHECK(settings_text(selector->help) == covers[option]);
+        CHECK(api->settings_row_poll(api->ctx, dress, &value, &changed) == VISE_OK);
+        CHECK(value == 1 && changed == 0);
+    }
+    CHECK(values[0] == 0u && values[1] == 0u && g_ps.settings_original_changes == 0);
+    return true;
+}
+
+// Gameplay has no Visual effects section, and its first switch is hidden on
+// some platforms. Our rows must show whether or not a visible switch exists.
+bool test_settings_gameplay_hidden_donor(bool visible_available)
+{
+    reset_fake();
+    game_ui_text_reset();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.settings_symbols_ok = true;
+    runtime.image_base = 0x140000000ull;
+    runtime.settings_tab = 0xBD09C566u;
+    game_ui_set_settings_ready(runtime, true);
+    const auto* api = make_game_ui_api(runtime);
+    game_ui_settings_hook_install(
+        reinterpret_cast<void*>(&fake_settings_count),
+        reinterpret_cast<void*>(&fake_settings_value_change));
+    std::vector<std::string> lines;
+    runtime.log = [](void* user, const char* what) noexcept {
+        static_cast<std::vector<std::string>*>(user)->emplace_back(what);
+    };
+    runtime.log_user = &lines;
+
+    uint32_t section = 0u;
+    uint32_t id = 0u;
+    CHECK(api->settings_section_add(api->ctx, "Mod options", &section) == VISE_OK);
+    CHECK(api->settings_row_add_ex(api->ctx, section, "First", 0, 1, &id) == VISE_OK);
+    CHECK(api->settings_row_add_ex(api->ctx, section, "Second", 0, 0, &id) == VISE_OK);
+
+    std::array<FakeSettingsRow, 2> stock{};
+    std::array<uint8_t, 2> values{};
+    std::array<void*, 2> items{&stock[0], &stock[1]};
+    for (std::size_t i = 0; i < stock.size(); ++i) {
+        stock[i].vtable = reinterpret_cast<void*>(runtime.image_base + 0x61CAE80u);
+        stock[i].priority = static_cast<uint32_t>(stock.size() - i);
+        stock[i].reference = {&stock[i], nullptr, &values[i]};
+    }
+    stock[0].visibility = 2u;
+    stock[1].visibility = visible_available ? 0u : 2u;
+    FakeSettingsSection sections[2]{};
+    sections[0] = {2u, 2u, items.data(), 0x4451EE58u, 0u, 0u};
+    FakeSettingsList list{};
+    list.sections = sections;
+    list.count = 1u;
+
+    // Display is left alone when the section goes on Gameplay.
+    (void)game_ui_settings_section_count(&list, &list.selectable);
+    CHECK(list.count == 1u && g_ps.settings_made == 0u);
+
+    list.tab = 0xBD09C566u;
+    list.selectable = 0u;
+    (void)game_ui_settings_section_count(&list, &list.selectable);
+    CHECK(sections[1].count == 2u);
+    CHECK(sections[1].visible);
+    CHECK(list.selectable == (visible_available ? 3u : 2u));
+    for (uint32_t i = 0; i < sections[1].count; ++i) {
+        const auto& row = *static_cast<FakeSettingsRow*>(sections[1].rows[i]);
+        CHECK(row.visibility == 0u);
+        CHECK(row.reference.field == &stock[visible_available ? 1u : 0u]);
+    }
+    CHECK(stock[0].visibility == 2u && values[0] == 0u && values[1] == 0u);
+
+    // One line per tab opened, then one for the built section.
+    CHECK(lines.size() == 3u);
+    CHECK(lines[2].find("0xBD09C566 built, 2 of 2 rows") != std::string::npos);
+    CHECK(lines[2].find(visible_available ? "visible row" : "hidden row") !=
+          std::string::npos);
+    list.selectable = 0u;
+    (void)game_ui_settings_section_count(&list, &list.selectable);
+    CHECK(lines.size() == 3u && sections[1].count == 2u);
     return true;
 }
 
@@ -14026,6 +14503,11 @@ int main(int argc, char** argv)
         !test_settings_display(1, 8) || !test_settings_display(2, 8) ||
         !test_settings_display(3, 8) || !test_settings_display(8, 8) ||
         !test_settings_display(3, 2) || !test_settings_display(3, 0) ||
+        !test_settings_gameplay_hidden_donor(true) ||
+        !test_settings_gameplay_hidden_donor(false) ||
+        !test_settings_choice_row() ||
+        !test_settings_choice_page() ||
+        !test_settings_choice_switch() ||
         !test_pause_parser_detour() || !test_pause_parser_other_arrays() ||
         !test_pause_parser_grid_look_alike() ||
         !test_pause_visibility_predicate() || !test_pause_accept_with_screen_table() ||

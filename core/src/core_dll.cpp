@@ -10889,6 +10889,14 @@ private:
                 if (count_ok && change_ok) {
                     g_game_ui.game.settings_value_change = reinterpret_cast<void (*)(void*, void*)>(
                         change_trampoline.load(std::memory_order_acquire));
+                    g_game_ui.settings_tab.store(config.settings_tab, std::memory_order_release);
+                    if (config.settings_tab != 0x8CB118F1u) {
+                        char line[96]{};
+                        std::snprintf(line, sizeof(line),
+                                      "game ui settings rows: section goes on Settings tab 0x%08X (vise.ini settings_tab)",
+                                      static_cast<unsigned>(config.settings_tab));
+                        log(VISE_LOG_INFO, line);
+                    }
                     vise::core::game_ui_set_settings_ready(g_game_ui, true);
                     log(VISE_LOG_INFO, "game ui settings rows: ready (two detours installed)");
                 } else {
