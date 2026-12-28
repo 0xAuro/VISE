@@ -60,9 +60,11 @@ struct NeedsParse {
         if (const auto hash = line.find('#'); hash != std::string_view::npos) {
             line = line.substr(0u, hash);
         }
-        while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r' ||
-                                 line.front() == '\xEF' || line.front() == '\xBB' || line.front() == '\xBF')) {
-            line.remove_prefix(1u);  // spaces, and a UTF-8 byte order mark on the first line
+        if (line_no == 1u && line.starts_with("\xEF\xBB\xBF")) {
+            line.remove_prefix(3u);  // a UTF-8 byte order mark
+        }
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r')) {
+            line.remove_prefix(1u);
         }
         while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) {
             line.remove_suffix(1u);

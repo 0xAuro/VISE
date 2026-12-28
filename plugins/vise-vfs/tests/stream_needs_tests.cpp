@@ -70,6 +70,9 @@ void test_parse() {
               "a bad line rejects the whole file");
     }
     check(parse_needs("").error == "no keys" && parse_needs("# nothing\n\n").error == "no keys", "no keys rejected");
+    const auto late_bom = parse_needs("0x1\n0x2\n\xEF\xBB\xBF" "0x24F99B4113561B3F\n");
+    check(!late_bom.error.empty() && late_bom.error.find("line 3") != std::string::npos,
+          "a byte order mark is allowed on the first line only");
 
     std::string many;
     for (std::uint64_t k = 1u; k <= vise_vfs::kNeedsMaxKeys + 1u; ++k) {
