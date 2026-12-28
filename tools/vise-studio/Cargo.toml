@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vise-studio-api",
+    "crates/vise-hash",
+    "crates/vise-inflate",
+    "crates/vise-rpf9",
+    "crates/vise-rsc8",
+    "crates/vise-ttpf",
+    "crates/vise-drawable",
+    "crates/vise-clip",
+    "crates/vise-meta",
+    "crates/vise-scene",
+    "crates/vise-gltf",
+    "crates/vise-project",
+    "crates/vise-push",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+authors = ["letilav0"]

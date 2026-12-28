@@ -1,0 +1,12 @@
+[package]
+name = "vise-studio-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Frozen DTO and error contract shared by every VISE Studio crate."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "1"
