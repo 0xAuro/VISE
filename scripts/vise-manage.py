@@ -2173,6 +2173,7 @@ _OFFICIAL_LOCALE_FILES = frozenset({
 
 # Packs that players had already added by hand before VISE shipped them.
 _FORMER_COMMUNITY_LOCALES = frozenset({
+    "plugins/locales/ar.json",
     "plugins/locales/ko-kr.json",
     "plugins/locales/vi.json",
     "plugins/locales/zh-cn.json",
