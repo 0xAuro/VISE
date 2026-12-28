@@ -1070,6 +1070,11 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (VISE_CALL* sprite_budget)(
         void* ctx,
         vise_gameui_sprite_budget_v1* out);
+
+    /* Show or hide a native settings page row. Hidden rows retain their values
+     * and can still be polled or updated. Check table size before use. */
+    vise_status_t (VISE_CALL* settings_page_row_set_visible)(
+        void* ctx, uint32_t row_id, int32_t visible);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

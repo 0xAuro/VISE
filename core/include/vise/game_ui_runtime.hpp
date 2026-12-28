@@ -558,6 +558,7 @@ struct GameUiRuntime {
     };
     struct SettingsPageRowEntry {
         bool active = false;
+        bool visible = true;
         uint32_t id = 0u;
         uint32_t section_id = 0u;
         uint32_t page_id = 0u;
@@ -598,6 +599,7 @@ struct GameUiRuntime {
     uint64_t settings_page_active_last_ms = 0u;
     bool settings_page_rendered = false;
     std::atomic<bool> settings_page_redraw{false};
+    std::atomic<bool> settings_page_rebuild_rows{false};
     std::atomic<bool> settings_page_refresh_widgets{false};
     std::atomic<bool> settings_page_route_passthrough{false};
     uint32_t settings_page_pending_tab_page_id = 0u;

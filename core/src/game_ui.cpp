@@ -5936,6 +5936,30 @@ vise_status_t settings_page_is_open_impl(
     return VISE_OK;
 }
 
+vise_status_t settings_page_row_set_visible_impl(
+    GameUiRuntime& runtime, uint32_t row_id, int32_t visible) noexcept
+{
+    if (!row_id || (visible != 0 && visible != 1))
+        return VISE_ERR_INVALID_ARG;
+    const auto ready = settings_pages_require_ready(runtime);
+    if (ready != VISE_OK)
+        return ready;
+    std::lock_guard<std::mutex> guard(runtime.settings_pages_mutex);
+    for (auto& row : runtime.settings_page_rows) {
+        if (!row.active || row.id != row_id)
+            continue;
+        if (row.visible != (visible != 0)) {
+            row.visible = visible != 0;
+            if (runtime.settings_page_active_id == row.page_id) {
+                runtime.settings_page_rebuild_rows.store(true, std::memory_order_release);
+                runtime.settings_page_redraw.store(true, std::memory_order_release);
+            }
+        }
+        return VISE_OK;
+    }
+    return VISE_ERR_NOT_FOUND;
+}
+
 vise_status_t settings_page_row_set_help_impl(
     GameUiRuntime& runtime, uint32_t row_id, const char* help) noexcept
 {
@@ -15664,6 +15688,14 @@ vise_status_t VISE_CALL api_settings_page_is_open(
     return settings_page_is_open_impl(*runtime, page_id, out_open);
 }
 
+vise_status_t VISE_CALL api_settings_page_row_set_visible(
+    void* ctx, uint32_t row_id, int32_t visible) noexcept
+{
+    auto* runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime) return VISE_ERR_INVALID_ARG;
+    return settings_page_row_set_visible_impl(*runtime, row_id, visible);
+}
+
 vise_status_t VISE_CALL api_settings_page_row_set_help(
     void* ctx, uint32_t row_id, const char* help) noexcept
 {
@@ -24682,11 +24714,10 @@ void sp_fill_rows_thunk(void* user) noexcept
         for (const auto& sec : rt.settings_sections) {
             if (!sec.active || sec.tab_id != c.tab_id)
                 continue;
-            if (sec_count < secs.size())
-                secs[sec_count++] = {sec.id, sec.label_hash};
+            const auto before = row_snap_count;
             for (std::size_t slot = 0; slot < rt.settings_page_rows.size(); ++slot) {
                 const auto& row = rt.settings_page_rows[slot];
-                if (!row.active || row.section_id != sec.id)
+                if (!row.active || !row.visible || row.section_id != sec.id)
                     continue;
                 if (row_snap_count >= rows_snap.size())
                     break;
@@ -24708,6 +24739,8 @@ void sp_fill_rows_thunk(void* user) noexcept
                 snap.not_default = sp_row_is_not_default_locked(rt, slot);
                 rows_snap[row_snap_count++] = snap;
             }
+            if (row_snap_count != before && sec_count < secs.size())
+                secs[sec_count++] = {sec.id, sec.label_hash};
         }
     }
 
@@ -25425,6 +25458,16 @@ extern "C" void VISE_CALL game_ui_settings_update(void* screen) noexcept
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
     const bool ours = runtime && screen && sp_is_our_active_screen(*runtime, screen);
     if (ours) {
+        if (runtime->settings_page_rebuild_rows.exchange(false, std::memory_order_acq_rel)) {
+            struct RebuildCall { void* screen; } call{screen};
+            (void)invoke_guarded(
+                [](void* u) noexcept {
+                    auto* s = static_cast<uint8_t*>(static_cast<RebuildCall*>(u)->screen);
+                    const uint32_t key = read_u32(s, settings_screen_rows_tab_offset);
+                    game_ui_settings_fill_rows(s + settings_screen_rows_offset, &key);
+                },
+                &call);
+        }
         const bool need_shadow =
             runtime->settings_page_refresh_widgets.exchange(false, std::memory_order_acq_rel);
         const bool need_redraw =
@@ -26442,6 +26485,7 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.settings_page_open = &api_settings_page_open;
     api.settings_page_is_open = &api_settings_page_is_open;
     api.settings_page_row_set_help = &api_settings_page_row_set_help;
+    api.settings_page_row_set_visible = &api_settings_page_row_set_visible;
     api.settings_page_get_focused_row = &api_settings_page_get_focused_row;
     api.settings_page_select_tab = &api_settings_page_select_tab;
     api.raster_frame = &api_raster_frame;

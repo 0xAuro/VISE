@@ -159,6 +159,11 @@ the full extended surface on x64):
   an open settings page (or `0`), enabling live HUD previews and contextual overlays.
 - `settings_page_select_tab(ctx, page_id, tab_id)` switches the active tab of an open settings page
   on the next UI tick.
+- `settings_page_row_set_visible(ctx, row_id, visible)` shows or hides a row on the next UI
+  update. Pass `0` to hide or `1` to show. Hidden rows retain their values and remain available
+  to polling, setters and restore operations. Sections with no visible rows are omitted.
+  Check the API table size through this member before calling it. A plugin can poll a parent
+  toggle and update the visibility of its dependent rows when the toggle changes.
 
 ### Defaults, Restore Default, & Restore All
 

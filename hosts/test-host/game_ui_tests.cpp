@@ -13588,6 +13588,14 @@ bool test_settings_pages_api()
     uint32_t row_bool = 0u;
     CHECK(api->settings_page_row_add(api->ctx, sec, &bool_desc, &row_bool) == VISE_OK);
     CHECK(row_bool != 0u);
+    CHECK(api->settings_page_row_set_visible != nullptr);
+    CHECK(api->settings_page_row_set_visible(api->ctx, 0u, 0) == VISE_ERR_INVALID_ARG);
+    CHECK(api->settings_page_row_set_visible(api->ctx, row_bool, 2) == VISE_ERR_INVALID_ARG);
+    CHECK(api->settings_page_row_set_visible(api->ctx, 0xFFFFFFFFu, 0) == VISE_ERR_NOT_FOUND);
+    CHECK(api->settings_page_row_set_visible(api->ctx, row_bool, 0) == VISE_OK);
+    CHECK(api->settings_page_row_set_int(api->ctx, row_bool, 1) == VISE_OK);
+    CHECK(api->settings_page_row_set_visible(api->ctx, row_bool, 1) == VISE_OK);
+    CHECK(api->settings_page_row_set_int(api->ctx, row_bool, 0) == VISE_OK);
 
     // INT slider row
     vise_gameui_settings_row_desc_v1 int_desc{};
