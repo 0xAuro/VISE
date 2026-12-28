@@ -22,6 +22,7 @@ struct StockPool {
     std::array<std::uint8_t, 16> header{};  // ETPF header as stored
     std::vector<std::uint8_t> records;      // textures * 16 bytes
     std::vector<std::uint64_t> keys;        // textures, ascending
+    std::vector<std::uint8_t> after_keys;   // the record_bytes bytes behind the keys
     std::vector<std::uint64_t> chunks;      // chunk_count words; the last is the end/sentinel word
     std::uint64_t size_word{};              // virtual_size with the byte above it, as stored
     std::array<std::uint8_t, 16> after_chunks{};  // the 16 bytes behind the chunk table
@@ -49,6 +50,7 @@ struct PoolPlan {
     std::array<std::uint8_t, 16> header{};
     std::vector<std::uint8_t> records;
     std::vector<std::uint64_t> keys;
+    std::vector<std::uint8_t> after_keys;     // as in the stock directory
     std::vector<std::uint64_t> stock_chunks;  // the stock chunk table (used to confirm the game's pool record)
     std::vector<std::uint64_t> new_chunks;  // stock table without its end word + new entries + new end word
     std::vector<std::uint8_t> region;       // bytes served for file offsets [file_size, file_size + region.size())
