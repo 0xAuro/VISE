@@ -739,6 +739,15 @@ struct GameUiRuntime {
     std::atomic<uint64_t> phone_contacts_obj{0u};
     std::atomic<uint64_t> phone_messenger_obj{0u};
     std::atomic<uint32_t> phone_messenger_focused_conv{0u};
+    // The last of the game's own conversations its script was told is focused.
+    // Only touched where the script peeks its events.
+    uint32_t phone_messenger_stock_index = 0u;
+    uint32_t phone_messenger_stock_conv = 0u;
+    // A redraw of the Messages list that could not go on: the rows the list has,
+    // then its count and changes when it stopped. No rows: nothing is pending.
+    uint32_t phone_messenger_redraw_rows = 0u;
+    uint32_t phone_messenger_redraw_count = 0u;
+    uint32_t phone_messenger_redraw_changes = 0u;
     std::atomic<uint32_t> phone_messenger_active_conv{0u};
     std::atomic<uint32_t> phone_messenger_focused_reply{0u};
     std::atomic<uint64_t> phone_social_obj{0u};
@@ -954,10 +963,13 @@ struct GameUiRuntime {
         uint32_t chat_generation = 0u;
         uint32_t rendered_chat_generation = 0u;
         int32_t pending_reply = -1;
+        uint64_t text_order = 0u;        // rank of the last text among all conversations
+        uint64_t listed_order = 0u;      // text_order its row was last placed for
     };
     static constexpr uint32_t first_phone_messenger_id = 0x564D0001u;
     static constexpr std::size_t phone_messenger_max_threads = 16u;
     std::array<PhoneMessengerThread, phone_messenger_max_threads> phone_messenger_threads{};
+    uint64_t phone_messenger_text_count = 0u; // phone_mutex
     std::bitset<phone_messenger_max_threads> published_phone_messenger;
     // A launcher and its streamed Messenger child can start on different ticks,
     // and Home can register (retiring HUD notices) right before launcher start.

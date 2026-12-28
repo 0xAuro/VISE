@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - **Story saves when the title jumps land in `tequila_native.dll` (`core/src/core_dll.cpp`, #580):** treats `tequila_native.dll` as a save-function owner, the same way as the other service DLLs, so the nine title jumps that land inside that DLL install the story blob (#508 follow-up).
+- **Custom Conversations in Messages (`core/`, #554):** the conversation with the newest text now stands at the top of the Messages list instead of the bottom, and one custom conversation opens after another without going through one of the game's own first.
 
 ## [1.2.0] - 2026-12-28
 
