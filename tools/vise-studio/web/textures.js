@@ -576,7 +576,8 @@ export class TextureStudioPanel {
       canvas.width = w;
       canvas.height = h;
     }
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext?.("2d");
+    if (!ctx) return;
     const cell = 8 * dpr;
     for (let y = 0; y < h; y += cell) {
       for (let x = 0; x < w; x += cell) {

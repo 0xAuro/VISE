@@ -27,6 +27,14 @@ function log(line) {
   el.scrollTop = el.scrollHeight;
 }
 
+window.addEventListener("error", (ev) => {
+  log("error: " + (ev.message || "unknown") + (ev.filename ? " @ " + ev.filename + ":" + ev.lineno : ""));
+});
+window.addEventListener("unhandledrejection", (ev) => {
+  const reason = ev.reason;
+  log("unhandled: " + (reason && reason.message ? reason.message : String(reason)));
+});
+
 async function invoke(cmd, args) {
   if (tauriInvoke) {
     return tauriInvoke(cmd, args || {});
@@ -127,6 +135,7 @@ function setMode(mode) {
 }
 
 function setGizmo(mode) {
+  if (!app.gizmo) return;
   app.gizmo.setMode(mode);
   document.querySelectorAll("[data-gizmo]").forEach((btn) => {
     btn.classList.toggle("is-on", btn.dataset.gizmo === mode);
@@ -252,7 +261,7 @@ async function showCalib(kind) {
   } catch (err) {
     log(String(err));
   }
-  app.viewport.showProcedural(kind);
+  app.viewport?.showProcedural(kind);
 }
 
 function viewportReady() {
@@ -293,42 +302,58 @@ async function pushLive() {
   }
 }
 
-async function boot() {
-  const dock = document.getElementById("dock-body");
-  dock.innerHTML = '<pre id="console-log" style="margin:0;font-family:var(--font-mono);white-space:pre-wrap"></pre><pre id="meta-tree" hidden style="margin:0;white-space:pre-wrap"></pre>';
+function showDock(which) {
+  const panes = {
+    console: "console-log",
+    textures: "dock-textures",
+    timeline: "dock-timeline",
+    meta: "meta-tree",
+  };
+  if (which === "textures") fillDockTextures();
+  if (which === "timeline") fillDockTimeline();
+  for (const [key, id] of Object.entries(panes)) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = key !== which;
+  }
+}
 
-  const canvas = document.getElementById("gl");
-  const viewport = new StudioViewport(canvas, {
-    demo: true,
-    onHud: (hud) => {
-      document.getElementById("hud").textContent = [
-        hud.mode,
-        hud.shading,
-        hud.triangles + " tris",
-        Math.round(hud.fps) + " fps",
-      ].join(" · ");
-    },
-    onPick: (id) => {
-      if (!id) return;
-      const trs = viewport.getTransform(id);
-      app.inspector.setModel({
-        identity: { name: id, ext: "vmesh", joaat: joaat32(String(id)) },
-        transform: trs ? { translation: trs.position, rotation: trs.rotation, scale: trs.scale } : undefined,
-      });
-    },
-  });
-  app.viewport = viewport;
-  viewport.showProcedural("vehicle_proxy");
-  app.gizmo = new TransformGizmo(viewport, {
-    onCommit: () => pushUndo("transform"),
-  });
+function fillDockTextures() {
+  const host = document.getElementById("dock-textures");
+  if (!host) return;
+  const rows = (app.entries || []).filter((e) => /\.(ttpf|dgtex|png)$/i.test(e.name || e.path || ""));
+  host.replaceChildren();
+  const title = document.createElement("div");
+  title.textContent = rows.length ? rows.length + " texture files in the open folder" : "No .ttpf / .dgtex yet. Open a runner, then use Textures mode (3) to decode into a canvas.";
+  host.appendChild(title);
+  for (const entry of rows.slice(0, 80)) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "dock-asset";
+    row.textContent = (entry.name || entry.path) + "";
+    row.addEventListener("click", () => {
+      setMode(3);
+      log("texture " + (entry.name || entry.path));
+    });
+    host.appendChild(row);
+  }
+}
+
+function fillDockTimeline() {
+  const host = document.getElementById("dock-timeline");
+  if (!host) return;
+  host.textContent = "Timeline — open Animation (4) for the bone tree, clip lanes, and FK pose. Clips in the scanned folder: " +
+    (app.entries || []).filter((e) => /\.(zcd|mrf|clip)$/i.test(e.name || "")).map((e) => e.name).slice(0, 12).join(", ");
+}
+
+async function boot() {
+  log("VISE Studio console ready");
 
   app.explorer = new ExplorerPanel(document.getElementById("explorer"), {
     onOpenFolder: () => openFolder(),
     onSelect: async (entries, primary) => {
       app.selected = primary;
       if (!primary) return;
-      app.inspector.setModel({
+      app.inspector?.setModel({
         identity: {
           name: primary.name,
           ext: (primary.name || "").split(".").pop(),
@@ -340,7 +365,7 @@ async function boot() {
       if (tauriInvoke && primary.path && /\.(obj|glb|zdr|zdd)$/i.test(primary.name || "")) {
         try {
           const bytes = await invoke("load_mesh_vmesh1", { req: { path: primary.path } });
-          if (bytes) viewport.addMesh(primary.path, new Uint8Array(bytes).buffer);
+          if (bytes && app.viewport) app.viewport.addMesh(primary.path, new Uint8Array(bytes).buffer);
         } catch (err) {
           log(String(err));
         }
@@ -351,9 +376,9 @@ async function boot() {
   app.inspector = new InspectorPanel(document.getElementById("inspector"), {
     onPushLive: () => pushLive(),
     onTransform: (dto) => {
-      const id = viewport.selectedId;
+      const id = app.viewport?.selectedId;
       if (!id) return;
-      viewport.setTransform(id, { position: dto.translation, rotation: dto.rotation, scale: dto.scale });
+      app.viewport.setTransform(id, { position: dto.translation, rotation: dto.rotation, scale: dto.scale });
       pushUndo("inspector transform");
     },
     onOpenMeta: () => document.querySelector('[data-dock="meta"]').click(),
@@ -372,7 +397,7 @@ async function boot() {
     onCommand: (cmd) => {
       if (cmd.id.startsWith("mode-")) setMode(Number(cmd.id.slice(5)));
       if (cmd.id === "push-live") pushLive();
-      if (cmd.id === "toggle-wireframe") viewport.setDebugFlag("wireframe", !viewport.wireframe);
+      if (cmd.id === "toggle-wireframe" && app.viewport) app.viewport.setDebugFlag("wireframe", !app.viewport.wireframe);
       if (cmd.id === "toggle-grid") log("grid stays on in the calibration viewport");
       if (cmd.id === "export-glb") document.querySelector(".vs-inspector")?.dispatchEvent(new Event("vise-export"));
       if (cmd.id === "reload-devbridge") invoke("devbridge_reload", { target: null }).then((r) => log("reload " + r)).catch((err) => log(String(err)));
@@ -386,10 +411,11 @@ async function boot() {
   document.querySelectorAll("[data-gizmo]").forEach((btn) => {
     btn.addEventListener("click", () => setGizmo(btn.dataset.gizmo));
   });
-  document.getElementById("frame-btn").addEventListener("click", () => viewport.frameSelection());
+  document.getElementById("frame-btn").addEventListener("click", () => app.viewport?.frameSelection());
   document.getElementById("wire-btn").addEventListener("click", () => {
-    viewport.wireframe = !viewport.wireframe;
-    viewport.setDebugFlag("wireframe", viewport.wireframe);
+    if (!app.viewport) return;
+    app.viewport.wireframe = !app.viewport.wireframe;
+    app.viewport.setDebugFlag("wireframe", app.viewport.wireframe);
   });
   document.querySelectorAll("[data-calib]").forEach((btn) => {
     btn.addEventListener("click", () => showCalib(btn.dataset.calib));
@@ -415,10 +441,11 @@ async function boot() {
         log("could not read " + file.name);
         return;
       }
-      viewport.addMesh("calib:" + file.name, new Uint8Array(bytes).buffer);
-      viewport.select("calib:" + file.name);
-      viewport.frameSelection();
-      viewport.setShading("lit");
+      if (!app.viewport) return;
+      app.viewport.addMesh("calib:" + file.name, new Uint8Array(bytes).buffer);
+      app.viewport.select("calib:" + file.name);
+      app.viewport.frameSelection();
+      app.viewport.setShading("lit");
     } catch (err) {
       log(String(err));
     }
@@ -440,9 +467,7 @@ async function boot() {
     tab.addEventListener("click", () => {
       document.querySelectorAll(".dock-tab").forEach((t) => t.classList.remove("is-active"));
       tab.classList.add("is-active");
-      const which = tab.dataset.dock;
-      document.getElementById("console-log").hidden = which !== "console";
-      document.getElementById("meta-tree").hidden = which !== "meta";
+      showDock(tab.dataset.dock);
     });
   });
 
@@ -469,7 +494,7 @@ async function boot() {
         log("redo " + item);
       }
     } else if (!ev.ctrlKey && !ev.altKey && ev.key.toLowerCase() === "f") {
-      viewport.frameSelection();
+      app.viewport?.frameSelection();
     } else if (ev.key >= "1" && ev.key <= "5" && !ev.altKey && !ev.__viseGizmo) {
       setMode(Number(ev.key));
     } else if (ev.key === "F5") {
@@ -484,6 +509,39 @@ async function boot() {
     const opt = ev.target.selectedOptions && ev.target.selectedOptions[0];
     scanRunner(ev.target.value, opt?.dataset.game || "");
   });
+
+  const canvas = document.getElementById("gl");
+  let viewport = null;
+  try {
+    viewport = new StudioViewport(canvas, {
+      demo: true,
+      onHud: (hud) => {
+        const hudEl = document.getElementById("hud");
+        if (!hudEl) return;
+        hudEl.textContent = [
+          hud.mode,
+          hud.shading,
+          hud.triangles + " tris",
+          Math.round(hud.fps) + " fps",
+        ].join(" · ");
+      },
+      onPick: (id) => {
+        if (!id || !viewport) return;
+        const trs = viewport.getTransform(id);
+        app.inspector?.setModel({
+          identity: { name: id, ext: "vmesh", joaat: joaat32(String(id)) },
+          transform: trs ? { translation: trs.position, rotation: trs.rotation, scale: trs.scale } : undefined,
+        });
+      },
+    });
+    app.viewport = viewport;
+    app.gizmo = new TransformGizmo(viewport, {
+      onCommit: () => pushUndo("transform"),
+    });
+    viewport.showProcedural("vehicle_proxy");
+  } catch (err) {
+    log("viewport: " + err);
+  }
 
   let bootInfo = null;
   try {

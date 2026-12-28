@@ -636,14 +636,18 @@ void main() {
     return;
   }
   vec3 L = normalize(uSunDir);
+  vec3 fillL = normalize(vec3(-0.65, -0.4, 0.62));
   float ndl = max(dot(N, L), 0.0);
+  float fill = max(dot(N, fillL), 0.0);
   float hemi = N.z * 0.5 + 0.5;
   vec3 amb = mix(uGround, uSky, clamp(hemi, 0.0, 1.0));
   vec3 V = normalize(uCam - vW);
   vec3 H = normalize(L + V);
   float spec = pow(max(dot(N, H), 0.0), 48.0) * ndl;
-  float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-  vec3 col = albedo * (amb + uSunCol * ndl) + vec3(spec) + rim * amb * 0.22;
+  float rim = pow(1.0 - max(dot(N, V), 0.0), 2.2);
+  vec3 fillCol = vec3(0.45, 0.55, 0.75);
+  vec3 rimCol = vec3(1.0, 0.62, 0.82);
+  vec3 col = albedo * (amb * 0.72 + uSunCol * ndl + fillCol * fill * 0.38) + vec3(spec * 0.55) + rim * rimCol * 0.42;
   frag = vec4(pow(max(col, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
 }`;
 
@@ -652,18 +656,23 @@ layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aColor;
 uniform mat4 uMVP;
 out vec3 vColor;
+out float vFade;
 void main() {
   vColor = aColor;
+  float dist = length(aPos.xy);
+  float edge = 1.0 - smoothstep(16.0, 46.0, dist);
+  vFade = aPos.z > 0.4 ? 1.0 : edge;
   gl_Position = uMVP * vec4(aPos, 1.0);
 }`;
 
 const COLOR_FS = `#version 300 es
 precision highp float;
 in vec3 vColor;
+in float vFade;
 out vec4 frag;
 uniform float uAlpha;
 void main() {
-  frag = vec4(vColor, uAlpha);
+  frag = vec4(vColor, uAlpha * vFade);
 }`;
 
 const FLAT_VS = `#version 300 es
@@ -986,6 +995,13 @@ export class StudioViewport {
     const grid = buildGrid();
     this._grid = this._colorVao(grid);
     this._gridCount = grid.length / 6;
+    const sky = new Float32Array([
+      -1, -1, 1, 0.07, 0.06, 0.10,
+      1, -1, 1, 0.07, 0.06, 0.10,
+      -1, 1, 1, 0.28, 0.16, 0.28,
+      1, 1, 1, 0.16, 0.18, 0.32,
+    ]);
+    this._sky = this._colorVao(sky);
     const marker = markerMesh();
     this._marker = this._meshGpu(marker);
     this._markerInstanceBuf = gl.createBuffer();
@@ -1907,11 +1923,21 @@ export class StudioViewport {
     this._lookAt(this._view);
     mulMat4(this._proj, this._view, this._vp);
 
+    gl.disable(gl.DEPTH_TEST);
     gl.useProgram(this.colorProg);
-    gl.uniformMatrix4fv(this._uColor.MVP, false, this._vp);
+    gl.uniformMatrix4fv(this._uColor.MVP, false, this._ident);
     gl.uniform1f(this._uColor.alpha, 1);
+    gl.bindVertexArray(this._sky.vao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.enable(gl.DEPTH_TEST);
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.uniformMatrix4fv(this._uColor.MVP, false, this._vp);
+    gl.uniform1f(this._uColor.alpha, 0.9);
     gl.bindVertexArray(this._grid.vao);
     gl.drawArrays(gl.LINES, 0, this._gridCount);
+    gl.disable(gl.BLEND);
     gl.bindVertexArray(null);
 
     const mode = this._shadingMode();

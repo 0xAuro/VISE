@@ -113,6 +113,18 @@ fn absorb_saved_runners(push_dir: &mut dyn FnMut(&Path)) -> (Option<String>, Vec
             for dir in runners {
                 preferred.push(absolute_lexical(&dir));
                 push_dir(&dir);
+                // A saved root is often the launcher folder; the real install sits one level down
+                // (`native`, `amd`, `bin`, …). Inspect those children when the parent is not itself a runner.
+                if inspect_runner_dir(&dir).is_err() {
+                    if let Ok(rd) = fs::read_dir(&dir) {
+                        for entry in rd.flatten().take(48) {
+                            let child = entry.path();
+                            if child.is_dir() && !is_reparse_point(&child) {
+                                push_dir(&child);
+                            }
+                        }
+                    }
+                }
             }
             game_dir = game;
         }
@@ -174,7 +186,8 @@ fn launcher_config_roots() -> Vec<PathBuf> {
 struct ManagerSettingsLite {
     #[serde(default)]
     game_dir: String,
-    #[serde(default)]
+    /// Manager writes `last_runner`. `selected_runner` is accepted as an alias.
+    #[serde(default, alias = "selected_runner")]
     last_runner: String,
     #[serde(default)]
     custom_runners: Vec<String>,

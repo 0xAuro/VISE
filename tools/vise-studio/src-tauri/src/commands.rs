@@ -963,6 +963,15 @@ pub fn run_self_test() -> Result<String, String> {
     ));
     let _ = fs::remove_file(&out);
 
+    let runners = detect_runners();
+    lines.push(format!("runners detected: {}", runners.len()));
+    for runner in &runners {
+        lines.push(format!(
+            "  runner {} {} {}",
+            runner.runner_id, runner.version, runner.path
+        ));
+    }
+
     lines.push("self-test OK".into());
     Ok(lines.join("\n"))
 }
