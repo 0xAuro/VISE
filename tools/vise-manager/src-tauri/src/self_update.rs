@@ -326,7 +326,7 @@ pub fn stage_manager_update(
         MAX_MANAGER_BYTES,
         120,
     )
-    .map_err(|e| ViseError::update(format!("Manager update download/verify failed: {}", e)))?;
+    .map_err(|e| ViseError::new(e.kind, format!("Manager update download/verify failed: {}", e)))?;
 
     let safe_ver = release
         .version
@@ -341,6 +341,8 @@ pub fn stage_manager_update(
         .collect::<String>();
     let stage_dir = update_root.join(format!("stage-{}", safe_ver));
     extract_manager_zip(&zip_path, &stage_dir)?;
+    File::open(stage_dir.join(MANAGER_EXE_NAME))
+        .map_err(|e| ViseError::blocked_file(MANAGER_EXE_NAME, e))?;
     Ok(stage_dir)
 }
 
@@ -427,6 +429,10 @@ pub fn write_apply_script(
     f.write_all(script.as_bytes())?;
     f.sync_all()?;
     Ok(script_path.to_path_buf())
+}
+
+pub fn installed_exe() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.with_file_name(MANAGER_EXE_NAME))
 }
 
 /// Write and spawn the detached Windows self-update helper `.cmd` script for `staged_dir`,

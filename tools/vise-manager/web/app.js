@@ -2408,6 +2408,57 @@
     $("#pref-open-dir").onclick = () => callApi("open_settings_folder");
   }
 
+  function showAntivirusHelp({ message, items, retry }) {
+    const rows = items
+      .map(
+        (item) => `
+        <div class="cfg-row">
+          <div>
+            <div class="cfg-title">${esc(item.kind)}</div>
+            <div class="cfg-desc av-path">${esc(item.path)}</div>
+          </div>
+          <button type="button" class="btn-outline btn-xs" data-copy-path="${esc(item.path)}">Copy</button>
+        </div>`
+      )
+      .join("");
+    openModal(
+      "Antivirus blocked the update",
+      `<p style="margin-top:0">${esc(message)}</p>
+       <p>The download matches the checksum published with this release, so this is probably a false positive. If you trust VISE, exclude these locations and try again:</p>
+       ${rows}
+       <ol class="av-steps">
+         <li>Select <strong>Open exclusions</strong> below. You can also get there from Windows Security &gt; Virus &amp; threat protection &gt; Manage settings &gt; Add or remove exclusions.</li>
+         <li>Select <strong>Add an exclusion</strong>, choose the type shown above, then paste the path. Do this for each location.</li>
+         <li>Come back here and select <strong>Try again</strong>.</li>
+       </ol>
+       <p class="av-note">Defender stops scanning everything in an excluded folder, including mods you add later. If you use another antivirus, add the exclusions there instead.</p>`,
+      [
+        { label: "Close", cls: "btn-outline", onClick: closeModal },
+        {
+          label: "Open exclusions",
+          cls: "btn-outline",
+          onClick: async () => {
+            const res = await callApi("open_av_exclusions");
+            if (!res.ok) showToast(res.error, "error");
+          },
+        },
+        {
+          label: "Try again",
+          cls: "btn-white",
+          onClick: async () => {
+            closeModal();
+            const res = await callApi(...retry);
+            if (!res.ok && res.error) showToast(res.error, "error");
+          },
+        },
+      ]
+    );
+    $("#modal-body").onclick = (e) => {
+      const btn = e.target.closest("[data-copy-path]");
+      if (btn) copyPath(btn.dataset.copyPath);
+    };
+  }
+
   function confirmUninstall(install) {
     openModal(
       "Uninstall VISE",
@@ -3154,6 +3205,8 @@
       renderActivity();
     } else if (event === "toast" && payload) {
       showToast(payload.message, payload.tone || "info");
+    } else if (event === "antivirus_blocked" && payload) {
+      showAntivirusHelp(payload);
     } else if (event === "hub_installed" && payload) {
       const slug = payload.slug || state.hub.installingSlug || "";
       state.hub.installingSlug = "";

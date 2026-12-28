@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Antivirus Help in VISE Manager (`tools/vise-manager/`, #579):** when Windows Defender or another antivirus blocks a VISE or Manager update that matches the release checksum, the Manager shows which locations to exclude, opens the Windows Security exclusions page and offers to try again. It never adds an exclusion itself.
+
 ## [1.2.0] - 2026-12-28
 
 [Full release notes](docs/releases/v1.2.0.md)
