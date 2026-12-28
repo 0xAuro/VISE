@@ -62,6 +62,7 @@ void set_detail_msg(std::string* out_detail, const char* msg) noexcept {
 constexpr uintptr_t kRvaRawStreamerInstancePtr      = 0x07BC7FC0u; // RawStreamer* global
 constexpr uintptr_t kRvaRawStreamerVtable           = 0x0631CDD0u; // RawStreamer primary vtable
 constexpr uintptr_t kRvaRawIsResource               = 0x000F63B0u;
+constexpr uintptr_t kRvaRawGetHash64                = 0x01FBF160u; // RawStreamer GetHash64 (vtable +0x2B8)
 constexpr uintptr_t kRvaRawGetResourceInfo          = 0x02A89A40u;
 constexpr uintptr_t kRvaPackIsResource              = 0x05523DB0u;
 constexpr uintptr_t kRvaPackGetResourceInfo         = 0x04EFCA60u;
@@ -772,6 +773,116 @@ bool seh_replace_object_handle(SetObjectHandleFn fn_set_handle,
 #endif
 }
 
+bool seh_module_uses_hash64(GetStreamingModuleFn fn_get_module,
+                            uint32_t file_type_id,
+                            bool* out_uses_hash64) noexcept {
+    *out_uses_hash64 = false;
+    if (fn_get_module == nullptr) {
+        return false;
+    }
+#if defined(_MSC_VER)
+    __try {
+#endif
+        void* mod = fn_get_module(file_type_id);
+        uintptr_t mod_vt = 0u;
+        if (mod == nullptr || !safe_read_ptr(reinterpret_cast<uintptr_t>(mod), mod_vt) || mod_vt == 0u) {
+            return false;
+        }
+        const auto fn_uses_hash64 = vtable_slot_fn<ModUsesHash64Fn>(mod_vt, kModVtableOffUsesHash64);
+        if (fn_uses_hash64 == nullptr) {
+            return false;
+        }
+        *out_uses_hash64 = fn_uses_hash64(mod) != 0u;
+        return true;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out_uses_hash64 = false;
+        return false;
+    }
+#endif
+}
+
+// New assets named by their number (`addon/0x<16 hex>.<ext>`). RegisterStreamingFile
+// registers a loose file under the hash RawStreamer gives it, that of its file name.
+// RawStreamer's GetHash64 slot (+0x2B8) is led through raw_hash64_detour, which
+// answers the number for these files' handles and asks the original for every other
+// one; register_numbered_addon checks that the slot is then found under the number. The slot is patched only once such a file is
+// registered, and only while it still holds the 1.0.2.1 function. The module is
+// pinned at install, so a caller still inside the detour after uninstall is safe.
+std::array<std::atomic<uint64_t>, 0xFFFFu> g_raw_keys{};
+std::atomic<GetHash64Fn> g_original_raw_hash64{nullptr};
+void** g_raw_hash64_slot = nullptr;
+
+uint64_t raw_hash64_detour(void* self, uint32_t handle) noexcept {
+    if (handle < g_raw_keys.size()) {
+        const uint64_t key = g_raw_keys[handle].load(std::memory_order_acquire);
+        if (key != 0u) {
+            return key;
+        }
+    }
+    const auto original = g_original_raw_hash64.load(std::memory_order_acquire);
+    return original != nullptr ? original(self, handle) : 0u;
+}
+
+bool seh_exchange_slot(void** slot, void* expected, void* replacement) noexcept {
+#if defined(_MSC_VER)
+    __try {
+#endif
+        return InterlockedCompareExchangePointer(slot, replacement, expected) == expected;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#endif
+}
+
+bool swap_vtable_slot(void** slot, void* expected, void* replacement) noexcept {
+    DWORD old_protect = 0u;
+    if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protect) == 0) {
+        return false;
+    }
+    const bool swapped = seh_exchange_slot(slot, expected, replacement);
+    DWORD ignored = 0u;
+    (void)VirtualProtect(slot, sizeof(void*), old_protect, &ignored);
+    return swapped;
+}
+
+// Called on the title thread during sync only.
+bool set_raw_key(uintptr_t game_base, uint32_t raw_handle, uint64_t key) noexcept {
+    if (raw_handle >= g_raw_keys.size()) {
+        return false;
+    }
+    if (key != 0u && g_raw_hash64_slot == nullptr) {
+        auto* const slot = reinterpret_cast<void**>(game_base + kRvaRawStreamerVtable + kVtableOffGetHash64);
+        auto* const original = reinterpret_cast<void*>(game_base + kRvaRawGetHash64);
+        uintptr_t current = 0u;
+        if (!safe_read_ptr(reinterpret_cast<uintptr_t>(slot), current) ||
+            current != reinterpret_cast<uintptr_t>(original)) {
+            return false; // Another build, or someone else's hook: leave it alone.
+        }
+        g_original_raw_hash64.store(addr_to_fn<GetHash64Fn>(current), std::memory_order_release);
+        if (!swap_vtable_slot(slot, original, reinterpret_cast<void*>(&raw_hash64_detour))) {
+            return false;
+        }
+        g_raw_hash64_slot = slot;
+    }
+    g_raw_keys[raw_handle].store(key, std::memory_order_release);
+    return key == 0u || g_raw_hash64_slot != nullptr;
+}
+
+void restore_raw_hash64_slot() noexcept {
+    for (auto& key : g_raw_keys) {
+        key.store(0u, std::memory_order_release);
+    }
+    if (g_raw_hash64_slot != nullptr) {
+        const auto original = g_original_raw_hash64.load(std::memory_order_acquire);
+        if (swap_vtable_slot(g_raw_hash64_slot, reinterpret_cast<void*>(&raw_hash64_detour),
+                             reinterpret_cast<void*>(original))) {
+            g_raw_hash64_slot = nullptr;
+        }
+    }
+}
+
 void emit_stream_log(StreamLogFn log_fn,
                      void* log_user,
                      StreamEventKind kind,
@@ -1335,11 +1446,58 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
                 if (early_addons_only) {
                     return false; // The archive with the asset may not be mounted yet
                 }
-                index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
-                ++summary.failures;
-                emit_stream_log(active_log_fn, active_log_user, StreamEventKind::SyncError,
-                                entry.local_utf8_path.c_str(), "no stock asset of this type has this number");
-                return true;
+                if (!is_early_addon_path(entry.local_utf8_path)) {
+                    index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                    ++summary.failures;
+                    emit_stream_log(active_log_fn, active_log_user, StreamEventKind::SyncError,
+                                    entry.local_utf8_path.c_str(), kNoStockNumberReason);
+                    return true;
+                }
+                const uintptr_t game_base = g_stream_hook.game_base;
+                uint32_t new_str_index = kInvalidStrIndex;
+                const char* reason = nullptr;
+                const auto result = register_numbered_addon(
+                    entry.file_type_id, static_cast<uint32_t>(entry.raw_entry_idx), number,
+                    new_str_index, reason,
+                    [&](uint32_t type, bool& wide) {
+                        return seh_module_uses_hash64(g_stream_hook.fn_get_module, type, &wide);
+                    },
+                    [&](uint32_t raw, uint64_t key) { return set_raw_key(game_base, raw, key); },
+                    [&](uint32_t raw, uint32_t& out) { return seh_register_addon(original, raw, &out); },
+                    [&](uint32_t type, uint64_t key, uint32_t& local, uint32_t& found) {
+                        return seh_find_existing_slot(g_stream_hook.fn_get_module, g_stream_hook.fn_make_str_index,
+                                                      type, 0u, key, &local, &found);
+                    });
+                if (result == NumberedAddonResult::NotReady) {
+                    ++summary.not_ready;
+                    return true;
+                }
+                char detail[200];
+                if (result == NumberedAddonResult::Failed) {
+                    index->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                    ++summary.failures;
+                    std::snprintf(detail, sizeof(detail), "%s (number 0x%016llx, typeId=%u, strIdx=%u)",
+                                  reason != nullptr ? reason : "registration by number failed",
+                                  static_cast<unsigned long long>(number),
+                                  static_cast<unsigned>(entry.file_type_id),
+                                  static_cast<unsigned>(new_str_index));
+                    emit_stream_log(active_log_fn, active_log_user, StreamEventKind::SyncError,
+                                    entry.local_utf8_path.c_str(), detail);
+                    return false;
+                }
+                index->mark_entry_state_if_generation(gen, i, StreamEntryState::RegisteredAddon, new_str_index);
+                index->record_addon_registered();
+                ++summary.addons_registered;
+                std::snprintf(detail, sizeof(detail),
+                              "registered add-on under its number: 0x%016llx rawIdx=%u typeId=%u strIdx=%u rsc=%u",
+                              static_cast<unsigned long long>(number),
+                              static_cast<unsigned>(entry.raw_entry_idx),
+                              static_cast<unsigned>(entry.file_type_id),
+                              static_cast<unsigned>(new_str_index),
+                              entry.is_resource ? 1u : 0u);
+                emit_stream_log(active_log_fn, active_log_user, StreamEventKind::RegisteredAddon,
+                                entry.local_utf8_path.c_str(), detail);
+                return false;
             }
 
             if (plan.action == StreamSyncAction::RegisterAddon) {
@@ -1495,6 +1653,7 @@ bool StreamHook::uninstall() noexcept {
     for (auto& slot : g_stock_handles) {
         slot.store(0u, std::memory_order_release);
     }
+    restore_raw_hash64_slot();
     if (g_stream_hook.patch_addr != nullptr) {
         const auto result = hook_memory::patch_code(
             g_stream_hook.patch_addr, g_stream_hook.jump, 0u,

@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **VISE Studio (`tools/vise-studio/`):** adds an MIT open-source Rust + Tauri v2 visual 3D asset workbench for GTA VI 1.0.2.1 with 5 task modes (Explorer & Archive + `Ctrl+K`, Model/Vehicle/Prop + WebGL2 3D PBR viewport & W/E/R gizmos + Blender 4.x live GLB bridge, Texture & Material `.ttpf`/BC1–BC7/`.dgtex`, Animation & Rig `.zcd`/`.mrf`/FK pose, and World/Map & Tuning `.zmap`/TimeCycle/Weapons/PSIN `.vpatch.json` + 1-click `vise.website` ZIP packager) plus atomic Push Live via DevBridge.
 - **Antivirus Help in VISE Manager (`tools/vise-manager/`, #579):** when Windows Defender or another antivirus blocks a VISE or Manager update that matches the release checksum, the Manager shows which locations to exclude, opens the Windows Security exclusions page and offers to try again. It never adds an exclusion itself.
+- **New streaming assets by number (`plugins/vise-vfs/`, #608):** `mods/stream/**/addon/0x<16 hex digits>.<ext>` registers a new asset under that number when no stock asset of its type has it, for types whose streaming module looks assets up by their 64-bit number. `RawStreamer`'s `GetHash64` vtable slot answers the number for that file's handle, and the new slot is checked to be found under the number afterwards. A numbered file outside `addon/` still only replaces.
 
 ### Fixed
 
