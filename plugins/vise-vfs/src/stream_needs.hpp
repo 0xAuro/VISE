@@ -190,7 +190,7 @@ struct NeedsList {
 // Holds the base mips of each list's textures while its stream file's slot is loaded.
 // `Ops` gives the title's calls (all on the title thread):
 //   uint64_t owner()                    the texture-set manager instance; handles belong to it
-//   bool is_loaded(uint32_t str_index)
+//   bool is_loaded(uint32_t str_index, bool& loaded)  false when it cannot tell
 //   bool known(uint64_t key)            the title's texture directory has the key
 //   bool has_room(std::size_t count)    the set pools can take a set of `count` keys
 //   uint32_t request(std::span<const uint64_t>)  a set handle, kNeedsNoHandle on failure
@@ -198,6 +198,7 @@ struct NeedsList {
 //   bool faulted()                      a call faulted: stop calling
 class NeedsResidency {
 public:
+    // The lists of the first scan; nothing is held yet.
     void reset(std::vector<NeedsList> lists) {
         held_.clear();
         held_.reserve(lists.size());
@@ -207,6 +208,39 @@ public:
             h.keys = std::move(list.keys);
             held_.push_back(std::move(h));
         }
+        generation_ = 0u;
+        mapped_ = false;
+    }
+
+    // The lists of a Live Rescan. A list whose stream file and keys are as before keeps
+    // its sets and the slot it was last seen holding the loose file in (a rescan does
+    // not change the slot, and the next sync skips it while it is loaded); every other
+    // list held before is let go.
+    template <typename Ops>
+    void replace(std::vector<NeedsList> lists, Ops& ops) {
+        std::vector<Held> next;
+        next.reserve(lists.size());
+        for (auto& list : lists) {
+            Held h;
+            h.path = std::move(list.stream_path);
+            h.keys = std::move(list.keys);
+            for (auto& old : held_) {
+                if (!old.path.empty() && old.path == h.path && old.keys == h.keys) {
+                    h = std::move(old);
+                    old.path.clear();
+                    break;
+                }
+            }
+            h.entry = kNoEntry;
+            next.push_back(std::move(h));
+        }
+        const uint64_t owner = held_.empty() || ops.faulted() ? 0u : ops.owner();
+        for (auto& old : held_) {
+            if (!old.path.empty()) {
+                drop(old, owner, ops);
+            }
+        }
+        held_ = std::move(next);
         generation_ = 0u;
         mapped_ = false;
     }
@@ -223,6 +257,11 @@ public:
         return n;
     }
 
+    // Sets granted that were forgotten, since the last call, without a release known to
+    // have gone through, because a texture-set call faulted (that release, or an earlier
+    // call). They may stay with the title's set manager.
+    [[nodiscard]] std::size_t take_abandoned() noexcept { return std::exchange(abandoned_, 0u); }
+
     template <typename Ops>
     void update(const StreamIndex& index, Ops& ops, std::vector<std::string>& log) {
         if (held_.empty() || ops.faulted()) {
@@ -238,13 +277,20 @@ public:
                 }
             }
             StreamEntry entry{};
-            const bool ours = h.entry != kNoEntry && index.get_entry(h.entry, entry, &generation_) &&
-                              needs_slot_is_ours(entry);
-            const bool loaded = ours && ops.is_loaded(entry.str_index);
+            const uint32_t slot =
+                h.entry != kNoEntry && index.get_entry(h.entry, entry, &generation_) ? our_slot(h, entry)
+                                                                                     : kGameInvalidStrIndex;
+            bool loaded = false;
+            if (valid_stream_index(slot) && !ops.is_loaded(slot, loaded)) {
+                if (ops.faulted()) {
+                    return;
+                }
+                continue;  // cannot tell: keep what is held, ask again next time
+            }
             if (ops.faulted()) {
                 return;
             }
-            if (!loaded) {
+            if (!valid_stream_index(slot) || !loaded) {
                 release(h, ops);
                 continue;
             }
@@ -269,14 +315,21 @@ public:
                 h.owner = owner;
                 requested_now = true;
             }
-            if (requested_now && !h.logged) {
-                h.logged = true;
-                std::size_t count = 0u;
+            if (requested_now) {
+                std::size_t held = 0u;
+                std::size_t listed = 0u;
                 for (const auto& set : h.sets) {
-                    count += set.keys.size();
+                    listed += set.keys.size();
+                    held += set.handle != kNeedsNoHandle ? set.keys.size() : 0u;
                 }
-                log.push_back(h.path + ": holding the base mips of " + std::to_string(count) +
-                              " texture(s) from its .needs while it is loaded");
+                if (held > h.reported) {
+                    h.reported = held;
+                    log.push_back(h.path + ": holding the base mips of " +
+                                  (held == listed ? std::to_string(held)
+                                                  : std::to_string(held) + " of " + std::to_string(listed)) +
+                                  " texture(s) from its .needs while it is loaded" +
+                                  (held == listed ? "" : "; the rest when the texture-set pools have room"));
+                }
             }
         }
     }
@@ -285,12 +338,7 @@ public:
     void release_all(Ops& ops) {
         const uint64_t owner = held_.empty() || ops.faulted() ? 0u : ops.owner();
         for (auto& h : held_) {
-            if (h.owner == owner) {
-                release(h, ops);
-            }
-            for (auto& set : h.sets) {
-                set.handle = kNeedsNoHandle;
-            }
+            drop(h, owner, ops);
         }
     }
 
@@ -304,12 +352,35 @@ private:
 
     struct Held {
         std::string path;
-        std::vector<uint64_t> keys;
-        std::vector<Set> sets;  // made once the slot first loads
+        std::vector<uint64_t> keys;  // as listed
+        std::vector<Set> sets;       // of the known keys, made once the slot first loads
         std::size_t entry = kNoEntry;
         uint64_t owner = 0u;
-        bool logged = false;
+        uint32_t slot = kGameInvalidStrIndex;  // last seen holding the loose file
+        std::size_t reported = 0u;             // keys the last "holding" line counted
+        bool unknown_logged = false;
     };
+
+    // The slot of `entry` while it holds the loose file, or kGameInvalidStrIndex. After
+    // a rescan the entry is pending until the next sync, and that sync skips a loaded
+    // slot (`skipped_loaded`) without touching it: the slot seen holding the loose file
+    // before still does. A skipped slot never seen holding it keeps the stock asset.
+    static uint32_t our_slot(Held& h, const StreamEntry& entry) noexcept {
+        if (needs_slot_is_ours(entry)) {
+            h.slot = entry.str_index;
+            return h.slot;
+        }
+        switch (entry.state) {
+            case StreamEntryState::Pending:
+            case StreamEntryState::BoundToRaw:
+                return h.slot;
+            case StreamEntryState::SkippedLoaded:
+                return entry.str_index == h.slot ? h.slot : kGameInvalidStrIndex;
+            default:
+                h.slot = kGameInvalidStrIndex;
+                return h.slot;
+        }
+    }
 
     void map(const StreamIndex& index) {
         if (mapped_ && generation_ == index.generation()) {
@@ -329,7 +400,8 @@ private:
     }
 
     // Keys the title does not know are left out once, with one line: by the time the
-    // model is loaded, its own textures' directory is. With none known, try again later.
+    // model is loaded, its own textures' directory is. With none known, one line, and
+    // try again later.
     template <typename Ops>
     static bool make_sets(Held& h, Ops& ops, std::vector<std::string>& log) {
         std::vector<uint64_t> known;
@@ -341,20 +413,15 @@ private:
             }
         }
         if (known.empty()) {
+            if (!h.unknown_logged) {
+                h.unknown_logged = true;
+                log.push_back(unknown_line(h.path, unknown, "none of the ") +
+                              "; nothing held, tried again while it is loaded");
+            }
             return false;
         }
         if (!unknown.empty()) {
-            std::string line = h.path + ": " + std::to_string(unknown.size()) +
-                               " texture key(s) of its .needs are not in the title's texture directory; left out:";
-            for (std::size_t i = 0u; i < unknown.size() && i < 8u; ++i) {
-                char hex[20];
-                std::snprintf(hex, sizeof(hex), " %016llx", static_cast<unsigned long long>(unknown[i]));
-                line += hex;
-            }
-            if (unknown.size() > 8u) {
-                line += " ...";
-            }
-            log.push_back(std::move(line));
+            log.push_back(unknown_line(h.path, unknown, "") + "; left out");
         }
         for (std::size_t at = 0u; at < known.size(); at += kNeedsKeysPerSet) {
             const auto end = std::min(known.size(), at + kNeedsKeysPerSet);
@@ -362,15 +429,51 @@ private:
                                                        known.begin() + static_cast<std::ptrdiff_t>(end)),
                                  kNeedsNoHandle});
         }
-        h.keys = std::move(known);
         return true;
     }
 
+    static std::string unknown_line(const std::string& path, const std::vector<uint64_t>& unknown,
+                                    const char* lead) {
+        std::string line = path + ": " + lead + std::to_string(unknown.size()) +
+                           " texture key(s) of its .needs are not in the title's texture directory:";
+        for (std::size_t i = 0u; i < unknown.size() && i < 8u; ++i) {
+            char hex[20];
+            std::snprintf(hex, sizeof(hex), " %016llx", static_cast<unsigned long long>(unknown[i]));
+            line += hex;
+        }
+        if (unknown.size() > 8u) {
+            line += " ...";
+        }
+        return line;
+    }
+
+    // Lets go of `h`'s sets if they belong to `owner`, the manager instance now; sets of
+    // an older instance went with it. After a fault nothing is called: the granted sets
+    // are forgotten and counted as abandoned.
     template <typename Ops>
-    static void release(Held& h, Ops& ops) {
+    void drop(Held& h, uint64_t owner, Ops& ops) {
+        if (!ops.faulted() && h.owner == owner) {
+            release(h, ops);
+            return;
+        }
         for (auto& set : h.sets) {
-            if (set.handle != kNeedsNoHandle && !ops.faulted()) {
-                ops.release(set.handle);
+            if (set.handle != kNeedsNoHandle && ops.faulted()) {
+                ++abandoned_;
+            }
+            set.handle = kNeedsNoHandle;
+        }
+    }
+
+    template <typename Ops>
+    void release(Held& h, Ops& ops) {
+        for (auto& set : h.sets) {
+            if (set.handle != kNeedsNoHandle) {
+                if (!ops.faulted()) {
+                    ops.release(set.handle);
+                }
+                if (ops.faulted()) {
+                    ++abandoned_;  // not called, or the call that faulted: not known to be let go
+                }
             }
             set.handle = kNeedsNoHandle;
         }
@@ -378,6 +481,7 @@ private:
 
     std::vector<Held> held_;
     uint64_t generation_ = 0u;
+    std::size_t abandoned_ = 0u;
     bool mapped_ = false;
 };
 

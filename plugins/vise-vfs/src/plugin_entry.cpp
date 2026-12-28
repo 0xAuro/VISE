@@ -556,9 +556,9 @@ void on_stream_event(vise_vfs::StreamEventKind kind,
     log_hook_event(*rt, level, line);
 }
 
-// Reads the `.needs` sidecars of a stream scan. Sets held for the previous scan are let go.
+// Reads the `.needs` sidecars of a stream scan. Sets held for a list the scan changed
+// or dropped are let go; an unchanged list keeps its own.
 void load_stream_needs(VfsRuntime& rt, const vise_vfs::StreamScanStats& st) {
-    rt.stream_hook.release_needed_textures(rt.needs);
     std::vector<std::string> messages;
     auto lists = vise_vfs::load_needs(st.needs_sidecars, rt.stream_index.snapshot_entries(), messages);
     for (std::size_t i = 0u; i < messages.size() && i < 64u; ++i) {
@@ -574,7 +574,11 @@ void load_stream_needs(VfsRuntime& rt, const vise_vfs::StreamScanStats& st) {
                     std::to_string(st.needs_sidecars.size()) + " .needs list(s) used, " +
                     std::to_string(keys) + " texture key(s)");
     }
-    rt.needs.reset(std::move(lists));
+    std::vector<std::string> lines;
+    rt.stream_hook.replace_needed_textures(rt.needs, std::move(lists), lines);
+    for (const auto& line : lines) {
+        log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] [needs] " + line);
+    }
 }
 
 void format_stream_scan_summary(VfsRuntime& rt, const vise_vfs::StreamScanStats& st, const char* reason) {
@@ -1694,7 +1698,13 @@ bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
             } catch (...) {
             }
         }
-        runtime.stream_hook.release_needed_textures(runtime.needs);
+        {
+            std::vector<std::string> lines;
+            runtime.stream_hook.release_needed_textures(runtime.needs, lines);
+            for (const auto& line : lines) {
+                log_msg(host, VISE_LOG_WARN, "[vise-vfs] [needs] " + line);
+            }
+        }
         const bool stream_drained = runtime.stream_hook.uninstall();
         const bool device_drained = runtime.hook.uninstall();
         if (runtime.config.log_meta_paths) {

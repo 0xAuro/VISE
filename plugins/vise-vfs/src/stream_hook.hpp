@@ -173,8 +173,13 @@ public:
     // appended to `log`. Does nothing on another build, or after a texture-set call faulted.
     void update_needed_textures(NeedsResidency& needs, std::vector<std::string>& log) noexcept;
 
+    // Title thread. Takes the `.needs` lists of a scan: a list as before keeps its sets,
+    // the others are let go (NeedsResidency::replace).
+    void replace_needed_textures(NeedsResidency& needs, std::vector<NeedsList> lists,
+                                 std::vector<std::string>& log) noexcept;
+
     // Title thread or shutdown. Lets go of every texture set `needs` holds.
-    void release_needed_textures(NeedsResidency& needs) noexcept;
+    void release_needed_textures(NeedsResidency& needs, std::vector<std::string>& log) noexcept;
 
     // Called during startup, before publishing the runtime to other threads.
     void register_addons_at_next_mount() noexcept { early_addons_requested_ = true; }

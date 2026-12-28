@@ -1528,6 +1528,7 @@ struct NeededTextureCalls {
     vise_textures::TextureSetApi api{};
     bool bound = false;
     bool faulted = false;  // a call faulted or the entry points differ: never call again
+    bool fault_reported = false;
 };
 NeededTextureCalls g_needed_textures{};
 
@@ -1620,10 +1621,9 @@ struct LiveNeedsOps {
         return needs_word(game_base + vise_textures::texture_sets_1021::kSetPool);
     }
 
-    bool is_loaded(uint32_t str_index) noexcept {
-        bool loaded = false;
-        // Fails closed (loaded) in seh_check_is_loaded; a fault here counts as not loaded.
-        return seh_check_is_loaded(fn_is_loaded, str_index, &loaded) && loaded;
+    // False when the query faulted: the caller keeps what it holds and asks again.
+    bool is_loaded(uint32_t str_index, bool& loaded) noexcept {
+        return seh_check_is_loaded(fn_is_loaded, str_index, &loaded);
     }
 
     bool known(uint64_t key) noexcept {
@@ -1657,6 +1657,23 @@ struct LiveNeedsOps {
     }
 };
 
+// The fault, once, wherever it first happened (a lookup, request or release), and the
+// sets granted before it that are now forgotten without being let go.
+void report_needs_fault(NeedsResidency& needs, std::vector<std::string>& log) noexcept {
+    try {
+        if (g_needed_textures.faulted && !g_needed_textures.fault_reported) {
+            g_needed_textures.fault_reported = true;
+            log.push_back("texture-set entry points differ or a call faulted; .needs lists are not held");
+        }
+        if (const std::size_t abandoned = needs.take_abandoned(); abandoned != 0u) {
+            log.push_back(std::to_string(abandoned) +
+                          " texture set(s) granted before the fault may not have been let go; the title "
+                          "keeps those until it rebuilds its texture-set manager or exits");
+        }
+    } catch (...) {
+    }
+}
+
 } // namespace
 #endif
 
@@ -1666,33 +1683,47 @@ void StreamHook::update_needed_textures(NeedsResidency& needs, std::vector<std::
     if (!call || g_stream_hook.index == nullptr || needs.lists() == 0u) {
         return;
     }
-    const bool was_faulted = g_needed_textures.faulted;
     try {
         LiveNeedsOps ops{g_stream_hook.game_base, g_stream_hook.fn_is_loaded};
         needs.update(*g_stream_hook.index, ops, log);
     } catch (...) {
     }
-    if (!was_faulted && g_needed_textures.faulted) {
-        try {
-            log.push_back("texture-set entry points differ or a call faulted; .needs lists are not held");
-        } catch (...) {
-        }
-    }
+    report_needs_fault(needs, log);
 #else
     (void)needs;
     (void)log;
 #endif
 }
 
-void StreamHook::release_needed_textures(NeedsResidency& needs) noexcept {
+void StreamHook::replace_needed_textures(NeedsResidency& needs, std::vector<NeedsList> lists,
+                                         std::vector<std::string>& log) noexcept {
+#if VISE_VFS_STREAM_WIN64
+    try {
+        LiveNeedsOps ops{g_stream_hook.game_base, g_stream_hook.fn_is_loaded};
+        needs.replace(std::move(lists), ops);
+    } catch (...) {
+    }
+    report_needs_fault(needs, log);
+#else
+    try {
+        needs.reset(std::move(lists));
+    } catch (...) {
+    }
+    (void)log;
+#endif
+}
+
+void StreamHook::release_needed_textures(NeedsResidency& needs, std::vector<std::string>& log) noexcept {
 #if VISE_VFS_STREAM_WIN64
     try {
         LiveNeedsOps ops{g_stream_hook.game_base, g_stream_hook.fn_is_loaded};
         needs.release_all(ops);
     } catch (...) {
     }
+    report_needs_fault(needs, log);
 #else
     (void)needs;
+    (void)log;
 #endif
 }
 

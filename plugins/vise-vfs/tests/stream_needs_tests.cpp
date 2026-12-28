@@ -143,13 +143,18 @@ struct FakeOps {
     std::set<std::uint64_t> known_keys;
     std::size_t room = 100000u;
     bool fault = false;
+    bool fault_on_release = false;
+    bool unsure = false;  // is_loaded cannot tell
     bool refuse = false;
     std::uint32_t next = 1u;
     std::map<std::uint32_t, std::vector<std::uint64_t>> live;  // handle -> keys
     std::vector<std::uint32_t> released;
 
     std::uint64_t owner() const { return pool_owner; }
-    bool is_loaded(std::uint32_t str_index) { return loaded.count(str_index) != 0u; }
+    bool is_loaded(std::uint32_t str_index, bool& is) {
+        is = loaded.count(str_index) != 0u;
+        return !unsure;
+    }
     bool known(std::uint64_t key) { return known_keys.count(key) != 0u; }
     bool has_room(std::size_t count) { return count <= room; }
     std::uint32_t request(std::span<const std::uint64_t> keys) {
@@ -162,6 +167,10 @@ struct FakeOps {
         return handle;
     }
     void release(std::uint32_t handle) {
+        if (fault_on_release) {
+            fault = true;
+            return;
+        }
         released.push_back(handle);
         live.erase(handle);
     }
@@ -226,6 +235,9 @@ void test_residency() {
     needs.update(index, ops, log);
     check(ops.live.size() == 1u && ops.live.begin()->second.size() == 256u && needs.held_sets() == 1u,
           "first set of 256 requested; the second waits for room");
+    check(log.size() == 2u && log[1].find("holding the base mips of 256 of 300 texture(s)") != std::string::npos &&
+              log[1].find("the rest when") != std::string::npos,
+          "a partial hold says how much is held");
     ops.room = 100000u;
     needs.update(index, ops, log);
     check(ops.live.size() == 2u && needs.held_sets() == 2u, "second set requested");
@@ -235,8 +247,8 @@ void test_residency() {
         held += k.size();
     }
     check(held == 300u, "the 300 known keys are held");
-    check(log.size() == 2u && log[1].find("holding the base mips of 300 texture(s)") != std::string::npos,
-          "one line when held");
+    check(log.size() == 3u && log[2].find("holding the base mips of 300 texture(s)") != std::string::npos,
+          "one line when all are held");
     needs.update(index, ops, log);
     check(ops.live.size() == 2u && ops.next == 3u, "held sets are not requested again");
 
@@ -245,7 +257,15 @@ void test_residency() {
     check(ops.live.empty() && ops.released.size() == 2u && needs.held_sets() == 0u, "let go when unloaded");
     ops.loaded.insert(900u);
     needs.update(index, ops, log);
-    check(ops.live.size() == 2u && log.size() == 2u, "held again on the next load, without another line");
+    check(ops.live.size() == 2u && log.size() == 3u, "held again on the next load, without another line");
+
+    // A load query that cannot tell keeps what is held.
+    ops.unsure = true;
+    ops.loaded.clear();
+    needs.update(index, ops, log);
+    check(ops.live.size() == 2u && needs.held_sets() == 2u, "unknown load state keeps the sets");
+    ops.unsure = false;
+    ops.loaded.insert(900u);
 
     // The manager was rebuilt: old handles are dropped, not released, and new ones made.
     ops.pool_owner = 0x2000u;
@@ -255,23 +275,56 @@ void test_residency() {
     check(ops.released.size() == released_before && ops.live.size() == 2u,
           "handles of another manager instance are forgotten");
 
-    // A rescan changes the generation: the list follows its file by path.
-    (void)index.scan(root);
-    needs.update(index, ops, log);
-    check(ops.live.empty(), "let go after a rescan until the file has its slot again");
-
-    needs.update(index, ops, log);
-    check(ops.live.empty(), "still nothing");
-    const auto again = index.snapshot_entries();
-    for (std::size_t i = 0u; i < again.size(); ++i) {
-        if (again[i].local_utf8_path == car) {
-            check(index.bind_entry(i, 7u, kFragmentType, 1u, 2u, true), "car bound again");
-            index.mark_entry_state_if_generation(index.generation(), i, StreamEntryState::InterceptedAtMount, 901u);
+    // A rescan changes the generation: the list follows its file by path, and an
+    // unchanged list keeps its sets through it.
+    const auto car_entry = [&]() {
+        const auto now = index.snapshot_entries();
+        for (std::size_t i = 0u; i < now.size(); ++i) {
+            if (now[i].local_utf8_path == car) {
+                return i;
+            }
         }
-    }
+        return std::size_t{0};
+    };
+    (void)index.scan(root);
+    needs.replace({NeedsList{car, keys}}, ops);
+    check(ops.live.size() == 2u && needs.held_sets() == 2u, "an unchanged list keeps its sets through a rescan");
+    needs.update(index, ops, log);
+    check(ops.live.size() == 2u, "kept while the entry waits for its sync");
+    check(index.bind_entry(car_entry(), 7u, kFragmentType, 1u, 2u, true), "car bound after the rescan");
+    index.mark_entry_state_if_generation(index.generation(), car_entry(), StreamEntryState::SkippedLoaded, 900u);
+    needs.update(index, ops, log);
+    check(ops.live.size() == 2u, "the slot it held before, skipped while loaded, is still its own");
+    ops.loaded.clear();
+    needs.update(index, ops, log);
+    check(ops.live.empty(), "let go when that slot unloads");
+    ops.loaded.insert(900u);
+    needs.update(index, ops, log);
+    check(ops.live.size() == 2u, "held again when that slot reloads");
+
+    // A skipped slot it never held is the stock asset's.
+    (void)index.scan(root);
+    needs.replace({NeedsList{car, keys}}, ops);
+    check(index.bind_entry(car_entry(), 7u, kFragmentType, 1u, 2u, true), "car bound again");
+    index.mark_entry_state_if_generation(index.generation(), car_entry(), StreamEntryState::SkippedLoaded, 905u);
+    ops.loaded.insert(905u);
+    needs.update(index, ops, log);
+    check(ops.live.empty(), "let go for a skipped slot it never held");
+    ops.loaded.erase(905u);
+
+    index.mark_entry_state_if_generation(index.generation(), car_entry(), StreamEntryState::InterceptedAtMount, 901u);
     ops.loaded.insert(901u);
     needs.update(index, ops, log);
     check(ops.live.size() == 2u, "held for the new slot");
+
+    // A changed list lets go of the old sets.
+    (void)index.scan(root);
+    needs.replace({NeedsList{car, {1u, 2u}}}, ops);
+    check(ops.live.empty() && needs.held_sets() == 0u, "a changed list lets go of its old sets");
+    check(index.bind_entry(car_entry(), 7u, kFragmentType, 1u, 2u, true), "car bound once more");
+    index.mark_entry_state_if_generation(index.generation(), car_entry(), StreamEntryState::InterceptedAtMount, 901u);
+    needs.update(index, ops, log);
+    check(ops.live.size() == 1u && ops.live.begin()->second.size() == 2u, "the new list is held");
 
     needs.release_all(ops);
     check(ops.live.empty() && needs.held_sets() == 0u, "release_all lets go of every set");
@@ -279,6 +332,35 @@ void test_residency() {
     ops.fault = true;
     needs.update(index, ops, log);
     check(ops.live.empty(), "no calls after a fault");
+    check(needs.take_abandoned() == 0u, "nothing abandoned when all was let go");
+
+    // A fault while letting go: the rest are not called, and are counted.
+    NeedsResidency faulting;
+    faulting.reset({NeedsList{car, keys}});
+    FakeOps two;
+    for (std::uint64_t k = 1u; k <= 300u; ++k) {
+        two.known_keys.insert(k);
+    }
+    two.loaded.insert(901u);
+    std::vector<std::string> lines;
+    faulting.update(index, two, lines);
+    check(two.live.size() == 2u, "two sets held");
+    two.fault_on_release = true;
+    faulting.release_all(two);
+    check(two.fault && two.released.empty() && faulting.held_sets() == 0u && faulting.take_abandoned() == 2u,
+          "sets not let go after a fault are counted as abandoned");
+
+    // Granted, then a fault elsewhere: a rescan forgets them without calling, and counts them.
+    NeedsResidency granted;
+    granted.reset({NeedsList{car, {1u}}});
+    FakeOps three;
+    three.known_keys = {1u};
+    three.loaded.insert(901u);
+    granted.update(index, three, lines);
+    check(three.live.size() == 1u, "one set held");
+    three.fault = true;
+    granted.replace({}, three);
+    check(three.released.empty() && granted.take_abandoned() == 1u, "a rescan after a fault counts the held set");
 
     // A request the title refuses is tried again later.
     NeedsResidency second;
@@ -300,7 +382,10 @@ void test_residency() {
     early.loaded.insert(901u);
     std::vector<std::string> quiet;
     third.update(index, early, quiet);
-    check(early.live.empty() && quiet.empty(), "no key known yet: nothing requested, nothing logged");
+    check(early.live.empty() && quiet.size() == 1u && quiet[0].find("none of the 2 texture key(s)") != std::string::npos,
+          "no key known yet: nothing requested, one line");
+    third.update(index, early, quiet);
+    check(early.live.empty() && quiet.size() == 1u, "tried again without another line");
     early.known_keys = {5u, 6u};
     third.update(index, early, quiet);
     check(early.live.size() == 1u && early.live.begin()->second.size() == 2u, "requested once the keys are known");
