@@ -37,6 +37,64 @@ Map and static bounds replacements take effect at archive mount. Restart after c
 
 Documentation and config files inside `mods/stream/` (`README.txt`, `.txt`, `.md`, `.ini`), symlinks, `..` path traversal, and paths exceeding 250 bytes are automatically ignored/rejected. If an existing asset is already loaded in memory when hot-rescanned, `vise-vfs` safely skips it (`SkippedLoaded`) rather than crashing.
 
+### Byte ranges (`packages/<id>/ranges/`)
+
+Some mods change a few bytes inside a large title file, such as an archive entry with no name or type, or a shared audio metadata file that two mods both change. Overriding the whole file is not practical for an archive like `levels.rpf`, and two whole-file overrides of the same file conflict. A package can instead list byte ranges that `vise-vfs` serves over the stock bytes whenever the title reads that file. Nothing on disk is changed.
+
+```text
+packages/<id>/ranges/
+  ranges.json
+  resident_patch.bin
+  entries/0001.bin
+```
+
+```json
+{
+  "schema": "vise.byte_ranges.v1",
+  "description": "optional",
+  "ranges": [
+    { "file": "x64/audio/sfx/RESIDENT.rpf", "offset": "0x1F400", "data": "resident_patch.bin",
+      "expect": "52 50 46 39" },
+    { "file": "x64/levels/levels.rpf", "offset": 4096, "data": "entries/0001.bin",
+      "expect_sha256": "<64 hex digits of the stock bytes the range replaces>", "note": "optional" }
+  ]
+}
+```
+
+| Key | Meaning |
+| :--- | :--- |
+| `file` | Title file, relative to the game folder (the folder `vise-textures` also uses: the one with `data/ttdb`). `/` or `\`; no drive, `:`, `.` or `..` segment; at most 250 bytes. |
+| `offset` | Where the range starts in that file: a non-negative integer, or a string with a decimal or `0x` hex number. |
+| `data` | File inside `ranges/` whose bytes replace the stock bytes from `offset` on. 1 byte to 64 MiB. The range is `offset` to `offset + size of data`, and it must end inside the title file. |
+| `expect` | Optional. The stock bytes the range replaces, as hex (spaces between bytes allowed), at most 4096 bytes and exactly as long as `data`. |
+| `expect_sha256` | Optional. SHA-256 of the stock bytes the range replaces. |
+| `note` | Optional text, ignored. |
+
+Rules:
+
+- **Checked at load.** A range is skipped, with one `vise.log` line naming the package, range and reason, when its title file is missing, the range runs past the end of the file, its data file is missing, empty or over 64 MiB, or the stock bytes differ from `expect` / `expect_sha256` (for example after a game update). The other ranges still load. A `ranges.json` that does not parse, has an unknown key, or a bad path is rejected as a whole.
+- **Overlaps.** Ranges stack. Where two ranges cover the same bytes, the later one wins: later in `ranges.json`, or from a later package in `(load_order, id)` order. Each overlap is logged with the winner. Note that this is the reverse of whole-file overrides, where the earlier package wins: ranges are edits on top of each other, like `.vpatch.json` patches.
+- **Budget.** At most 512 MiB of range data in total; ranges past it are skipped.
+- **Live Rescan** reloads every `ranges.json` and data file. New reads use the new ranges at once, including reads of files the title already has open.
+- **Whole-file overrides win.** When `mods/` or a package `overrides/` folder replaces the same file, the title reads the loose file and no range applies to it: files opened below the `mods/` and `packages/` folders are never treated as title files.
+
+One summary line per scan, then one line per skip or overlap (at most 64):
+
+```text
+[vise-vfs] byte ranges (initial scan): 2 loaded, 1 skipped, 1 overlap(s), 2 title file(s), 4104 bytes from 2 manifest(s)
+[vise-vfs] byte ranges: aaa ranges[1] x64/audio/sfx/RESIDENT.rpf: the title file differs from what the range expects (sha256 of the stock range ...); skipped
+[vise-vfs] byte ranges: x64/levels/levels.rpf bytes 4096-4104: bbb ranges[0] (fix.bin) wins over aaa ranges[1] (entries/0001.bin)
+[vise-vfs] byte ranges: file reads hooked, DirectStorage hooked
+[vise-vfs] byte ranges: serving x64/levels/levels.rpf to DirectStorage reads of ...\x64\levels\levels.rpf
+```
+
+How the ranges reach the title's reads:
+
+- **DirectStorage.** The DirectStorage factory's `OpenFile` and `CreateQueue` and the queue's `Enqueue` are hooked the way `vise-textures` hooks them (import slot `RVA 0x6793FB8`, factory slots 4 and 10, queue slot 3). A request that reads bytes of a ranged file is answered from memory, as `vise-textures` answers its pool reads: `vise-vfs` reads the stock window from the file, copies the ranges over it and enqueues the request with a `MEMORY` source. These buffers stay allocated for the process lifetime because the queue may read them later; at most 256 MiB, after which reads are stock again (logged). Compressed requests are passed on unchanged and logged once per file.
+- **Win32 file reads** (`fiDeviceLocal`, and `hustler_game.dll` / `tequila_native.dll` when loaded): their imports of `CreateFileW`, `ReadFile` and `CloseHandle` are led through `vise-vfs`, as `vise-textures` does for those runners. A read-only handle to a ranged file is remembered (only if the file still has the size it had at load), and a read that touches a range gets the range bytes copied over the stock bytes before the call returns, for synchronous and overlapped handles. Handles that may complete at an I/O completion port are left alone and logged once.
+- A file is recognised by the path the title opens: the full path in the game folder, or any path that ends in `\<file>` (the longest such `file` wins). The first open of each ranged file is logged with the path the title used.
+- Files the title opened through DirectStorage before `vise-vfs` hooked it are not served. The hooks go in when the first range loads, at plugin start.
+
 ## Configuration (`vise-vfs.ini`)
 
 Optional INI placed in the runner directory (or `plugins/vise-vfs.ini`):
@@ -51,6 +109,7 @@ log_redirects = false
 log_first_hits = true
 allow_rpf_overrides = true
 max_files = 65536
+enable_byte_ranges = true
 ```
 
 ## In-Game Controls (`vise-menu.asi`)
