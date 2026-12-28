@@ -5957,6 +5957,30 @@ bool sp_row_shown_locked(const GameUiRuntime& runtime, std::size_t slot) noexcep
     return true;
 }
 
+// Which of the built rows rules hide now, and how many lines the list then has: one for each
+// shown row and two for each section with a header, less the gap above the first.
+uint64_t sp_hidden_rows_locked(const GameUiRuntime& runtime, uint32_t& lines) noexcept
+{
+    uint64_t hidden = 14695981039346656037ull; // FNV-1a over the hidden slots
+    uint32_t rows = 0u, sections = 0u, last_section = 0u;
+    for (uint32_t i = 0u; i < runtime.settings_page_shown_count; ++i) {
+        const std::size_t slot = runtime.settings_page_shown_slots[i];
+        if (slot >= runtime.settings_page_rows.size())
+            continue;
+        if (!sp_row_shown_locked(runtime, slot)) {
+            hidden = (hidden ^ (slot + 1u)) * 1099511628211ull;
+            continue;
+        }
+        ++rows;
+        if (runtime.settings_page_rows[slot].section_id != last_section) {
+            last_section = runtime.settings_page_rows[slot].section_id;
+            ++sections;
+        }
+    }
+    lines = sections ? rows + sections * 2u - 1u : 0u;
+    return hidden;
+}
+
 // The slot of the row at a focus position, which counts shown rows only.
 std::size_t sp_focused_slot_locked(const GameUiRuntime& runtime, uint32_t focus) noexcept
 {
@@ -25038,6 +25062,8 @@ void sp_fill_rows_thunk(void* user) noexcept
                         static_cast<uint32_t>(b.slot);
             }
         }
+        uint32_t lines = 0u;
+        rt.settings_page_hidden_rows = sp_hidden_rows_locked(rt, lines);
     }
 
     // 6. Let the title's section_count sort sections/rows and compute exact counts
@@ -25278,6 +25304,32 @@ void game_ui_settings_install_row_rule(void* widget, uint32_t kind) noexcept
         g_sp_rule_sources[kind] = source;
     }
     *static_cast<void***>(widget) = g_sp_rule_vtables[kind];
+}
+
+bool game_ui_settings_prepare_relayout(void* rows) noexcept
+{
+    GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
+    if (!runtime || !rows)
+        return false;
+    uint32_t lines = 0u;
+    {
+        std::lock_guard<std::mutex> guard(runtime->settings_pages_mutex);
+        const uint64_t hidden = sp_hidden_rows_locked(*runtime, lines);
+        if (hidden == runtime->settings_page_hidden_rows)
+            return false;
+        runtime->settings_page_hidden_rows = hidden;
+    }
+    // The game's redraw keeps the old row range of a list under 18 lines, so rows that appear
+    // are never placed. It clears and places every row when the list looks scrolled.
+    if (lines < 18u) {
+        (void)invoke_guarded(
+            [](void* list) noexcept {
+                write_u32(list, 0x118u, 1u);                // first shown line
+                static_cast<uint8_t*>(list)[0x230u] = 1u;   // lines changed
+            },
+            rows);
+    }
+    return true;
 }
 
 extern "C" void VISE_CALL game_ui_settings_fill_rows(void* rows, const uint32_t* tab) noexcept
@@ -25585,6 +25637,9 @@ extern "C" void VISE_CALL game_ui_settings_update(void* screen) noexcept
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
     const bool ours = runtime && screen && sp_is_our_active_screen(*runtime, screen);
     if (ours) {
+        if (game_ui_settings_prepare_relayout(
+                static_cast<uint8_t*>(screen) + settings_screen_rows_offset))
+            runtime->settings_page_redraw.store(true, std::memory_order_release);
         const bool need_shadow =
             runtime->settings_page_refresh_widgets.exchange(false, std::memory_order_acq_rel);
         const bool need_redraw =

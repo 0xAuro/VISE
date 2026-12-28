@@ -13677,6 +13677,13 @@ bool test_settings_pages_api()
         CHECK(shown() && bytes[0x38u] == 0u); // list on 1, int 105
         CHECK(api->settings_page_row_set_int(api->ctx, row_list, 0) == VISE_OK);
         CHECK(!shown() && bytes[0x38u] == 2u); // its controller is hidden
+        // A change in which rows show marks the short list to be placed again, once.
+        uint8_t list[0x240]{};
+        CHECK(game_ui_settings_prepare_relayout(list));
+        CHECK(list[0x118u] == 1u && list[0x230u] == 1u);
+        std::memset(list, 0, sizeof(list));
+        CHECK(!game_ui_settings_prepare_relayout(list));
+        CHECK(list[0x118u] == 0u && list[0x230u] == 0u);
         CHECK(api->settings_page_row_set_int(api->ctx, row_list, 1) == VISE_OK);
         CHECK(shown() && bytes[0x38u] == 0u);
         CHECK(follow(api->ctx, row_bool, row_int, 110, 120) == VISE_OK);
