@@ -74,6 +74,9 @@ button, input, textarea, select { font: inherit; color: inherit; }
 
 button { cursor: pointer; }
 
+/* Author `display` must not beat the hidden attribute (command palette starts closed). */
+[hidden] { display: none !important; }
+
 :focus-visible {
   outline: 1px solid var(--accent);
   outline-offset: 1px;

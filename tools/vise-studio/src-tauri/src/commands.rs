@@ -77,15 +77,45 @@ pub fn detect_runners_cmd() -> Vec<vise_studio_api::RunnerInstallDto> {
 }
 
 #[tauri::command]
-pub fn browse_folder(path: String) -> Result<Vec<AssetEntry>, String> {
+pub fn browse_folder(path: String, game_dir: Option<String>) -> Result<Vec<AssetEntry>, String> {
     let root = PathBuf::from(&path);
     if !root.is_dir() {
         return Err(format!("not a folder: {path}"));
     }
     let mut out = Vec::new();
     scan_dir(&root, &root, 0, &mut out)?;
+    if let Some(game) = game_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let game_root = PathBuf::from(game);
+        if game_root.is_dir() && game_root != root {
+            let mut game_files = Vec::new();
+            scan_dir(&game_root, &game_root, 0, &mut game_files)?;
+            for mut entry in game_files {
+                let lower = entry.name.to_ascii_lowercase();
+                if !(lower.ends_with(".ttpf")
+                    || lower.ends_with(".rpf")
+                    || lower.ends_with(".glb")
+                    || lower.ends_with(".obj"))
+                {
+                    continue;
+                }
+                entry.path = game_root
+                    .join(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR))
+                    .display()
+                    .to_string();
+                out.push(entry);
+            }
+        }
+    }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
+}
+
+#[tauri::command]
+pub fn pick_folder() -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title("Open folder")
+        .pick_folder()
+        .map(|path| path.display().to_string())
 }
 
 fn scan_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<AssetEntry>) -> Result<(), String> {

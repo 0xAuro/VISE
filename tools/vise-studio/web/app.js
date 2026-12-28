@@ -155,12 +155,117 @@ function bindResize(gutter, pane, edge) {
   });
 }
 
-async function refreshBridge() {
+let bridgeState = "";
+
+async function refreshBridge(forceLog) {
   const health = await invoke("devbridge_health", { target: null });
   const dot = document.getElementById("bridge-dot");
   const live = !!(health && health.reachable);
   dot.style.color = live ? "var(--ok)" : "var(--fg-dim)";
-  document.getElementById("bridge-status").title = health?.detail || (live ? health.version || "live" : "offline");
+  const state = live ? ("live " + (health.version || health.detail || "ok")) : (health?.detail || "unreachable");
+  document.getElementById("bridge-status").title = state;
+  if (forceLog || state !== bridgeState) {
+    if (forceLog || bridgeState) log("DevBridge " + state);
+    bridgeState = state;
+  }
+}
+
+function askFolderPath() {
+  return new Promise((resolve) => {
+    const scrim = document.createElement("div");
+    scrim.className = "modal-scrim";
+    scrim.innerHTML = '<div class="modal palette-card"><p class="kicker">Open folder</p><input class="field" placeholder="Game dir, mods, .rpf, or .glb folder" aria-label="Folder path"><div style="display:flex;gap:8px;margin-top:10px"><button type="button" class="btn btn-accent" data-ok>Open</button><button type="button" class="btn" data-cancel>Cancel</button></div></div>';
+    const input = scrim.querySelector("input");
+    const finish = (value) => {
+      scrim.remove();
+      resolve(value || "");
+    };
+    scrim.querySelector("[data-ok]").addEventListener("click", () => finish(input.value.trim()));
+    scrim.querySelector("[data-cancel]").addEventListener("click", () => finish(""));
+    scrim.addEventListener("mousedown", (ev) => {
+      if (ev.target === scrim) finish("");
+    });
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") finish(input.value.trim());
+      if (ev.key === "Escape") finish("");
+    });
+    document.body.appendChild(scrim);
+    input.focus();
+  });
+}
+
+async function chooseFolder() {
+  try {
+    const picked = await invoke("pick_folder");
+    if (picked) return picked;
+  } catch (err) {
+    log(String(err));
+  }
+  return askFolderPath();
+}
+
+async function scanRunner(path, gameDir) {
+  app.runner = path || "";
+  if (!app.runner) return;
+  try {
+    const entries = await invoke("browse_folder", { path: app.runner, gameDir: gameDir || null });
+    app.entries = entries || [];
+    app.explorer.setEntries(app.entries);
+    log("scanned " + app.entries.length + " assets");
+  } catch (err) {
+    log(String(err));
+  }
+}
+
+async function openFolder() {
+  const path = await chooseFolder();
+  if (!path) return;
+  const select = document.getElementById("runner-select");
+  let opt = [...select.options].find((item) => item.value === path);
+  if (!opt) {
+    opt = document.createElement("option");
+    opt.value = path;
+    opt.textContent = path;
+    select.appendChild(opt);
+  }
+  select.value = path;
+  await scanRunner(path, opt.dataset.game || "");
+}
+
+async function showCalib(kind) {
+  document.querySelectorAll("[data-calib]").forEach((btn) => {
+    btn.classList.toggle("is-on", btn.dataset.calib === kind);
+  });
+  viewportReady();
+  try {
+    const bytes = await invoke("load_mesh_vmesh1", { req: { kind } });
+    if (bytes && bytes.length) {
+      for (const id of [...app.viewport._nodes.keys()]) {
+        if (String(id).startsWith("calib")) app.viewport.remove(id);
+      }
+      app.viewport.addMesh("calib:" + kind, new Uint8Array(bytes).buffer);
+      app.viewport.select("calib:" + kind);
+      app.viewport.frameSelection();
+      app.viewport.setShading("lit");
+      return;
+    }
+  } catch (err) {
+    log(String(err));
+  }
+  app.viewport.showProcedural(kind);
+}
+
+function viewportReady() {
+  const canvas = document.getElementById("gl");
+  canvas.style.visibility = "visible";
+  const stage = document.getElementById("mode-stage");
+  if (app.mode >= 3) {
+    stage.style.display = "none";
+    app.mode = 2;
+    document.querySelectorAll(".mode").forEach((btn) => {
+      btn.classList.toggle("is-active", Number(btn.dataset.mode) === 2);
+    });
+  }
 }
 
 async function pushLive() {
@@ -213,11 +318,13 @@ async function boot() {
     },
   });
   app.viewport = viewport;
+  viewport.showProcedural("vehicle_proxy");
   app.gizmo = new TransformGizmo(viewport, {
     onCommit: () => pushUndo("transform"),
   });
 
   app.explorer = new ExplorerPanel(document.getElementById("explorer"), {
+    onOpenFolder: () => openFolder(),
     onSelect: async (entries, primary) => {
       app.selected = primary;
       if (!primary) return;
@@ -284,6 +391,39 @@ async function boot() {
     viewport.wireframe = !viewport.wireframe;
     viewport.setDebugFlag("wireframe", viewport.wireframe);
   });
+  document.querySelectorAll("[data-calib]").forEach((btn) => {
+    btn.addEventListener("click", () => showCalib(btn.dataset.calib));
+  });
+  document.getElementById("open-mesh-btn").addEventListener("click", () => {
+    document.getElementById("open-mesh").click();
+  });
+  document.getElementById("open-mesh").addEventListener("change", async (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    ev.target.value = "";
+    if (!file) return;
+    viewportReady();
+    try {
+      const buf = await file.arrayBuffer();
+      const lower = file.name.toLowerCase();
+      let bytes = null;
+      if (lower.endsWith(".obj")) {
+        bytes = await invoke("load_mesh_vmesh1", { req: { objText: new TextDecoder().decode(buf) } });
+      } else {
+        bytes = await invoke("import_glb", { bytes: Array.from(new Uint8Array(buf)) });
+      }
+      if (!bytes || !bytes.length) {
+        log("could not read " + file.name);
+        return;
+      }
+      viewport.addMesh("calib:" + file.name, new Uint8Array(bytes).buffer);
+      viewport.select("calib:" + file.name);
+      viewport.frameSelection();
+      viewport.setShading("lit");
+    } catch (err) {
+      log(String(err));
+    }
+  });
+  document.getElementById("open-folder").addEventListener("click", () => openFolder());
   document.getElementById("push-live").addEventListener("click", () => pushLive());
   document.getElementById("theme-toggle").addEventListener("click", () => {
     const html = document.documentElement;
@@ -334,21 +474,15 @@ async function boot() {
       setMode(Number(ev.key));
     } else if (ev.key === "F5") {
       ev.preventDefault();
-      refreshBridge();
-      log("DevBridge poll");
+      refreshBridge(true);
     } else if (!ev.ctrlKey && !ev.__viseGizmo && ev.code === "KeyW") setGizmo("translate");
     else if (!ev.ctrlKey && !ev.__viseGizmo && ev.code === "KeyE") setGizmo("rotate");
     else if (!ev.ctrlKey && !ev.__viseGizmo && ev.code === "KeyR") setGizmo("scale");
   });
 
   document.getElementById("runner-select").addEventListener("change", (ev) => {
-    app.runner = ev.target.value;
-    if (!app.runner) return;
-    invoke("browse_folder", { path: app.runner }).then((entries) => {
-      app.entries = entries || [];
-      app.explorer.setEntries(app.entries);
-      log("scanned " + app.entries.length + " assets");
-    }).catch((err) => log(String(err)));
+    const opt = ev.target.selectedOptions && ev.target.selectedOptions[0];
+    scanRunner(ev.target.value, opt?.dataset.game || "");
   });
 
   let bootInfo = null;
@@ -365,13 +499,22 @@ async function boot() {
     for (const runner of bootInfo.runners || []) {
       const opt = document.createElement("option");
       opt.value = runner.path;
+      opt.dataset.game = runner.gameDir || "";
       opt.textContent = runner.runnerId + " " + runner.version;
       select.appendChild(opt);
     }
+    const first = (bootInfo.runners || [])[0];
+    if (first && first.path) {
+      select.value = first.path;
+      await scanRunner(first.path, first.gameDir || "");
+    }
     log((tauriInvoke ? "desktop" : "browser preview") + " · " + bootInfo.name + " " + bootInfo.version);
   }
-  await refreshBridge();
-  if (viewport.selectedId == null) viewport.select("__demo");
+  await refreshBridge(false);
+  showCalib("vehicle_proxy");
+  setInterval(() => {
+    refreshBridge(false);
+  }, 5000);
 }
 
 boot();

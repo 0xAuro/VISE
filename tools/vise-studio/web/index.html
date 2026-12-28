@@ -13,6 +13,7 @@
       <span class="type-chip" id="project-chip">Untitled</span>
       <span class="badge" id="build-badge">1.0.2.1</span>
       <select id="runner-select" class="icon-btn" aria-label="Runner" style="max-width:220px"></select>
+      <button type="button" class="btn" id="open-folder">Open Folder</button>
       <span class="crumb" id="bridge-status"><span id="bridge-dot">●</span> DevBridge</span>
       <button type="button" class="btn" id="theme-toggle">Midnight</button>
       <button type="button" class="btn btn-accent" id="push-live">Push Live</button>
@@ -38,6 +39,11 @@
             <button type="button" class="btn" data-gizmo="scale">R</button>
             <button type="button" class="btn" id="frame-btn">F</button>
             <button type="button" class="btn" id="wire-btn">Wire</button>
+            <button type="button" class="btn is-on" data-calib="vehicle_proxy">Vehicle</button>
+            <button type="button" class="btn" data-calib="cube">Cube</button>
+            <button type="button" class="btn" data-calib="pillar">Pillar</button>
+            <button type="button" class="btn" id="open-mesh-btn">Open GLB/OBJ</button>
+            <input id="open-mesh" type="file" accept=".glb,.obj,model/gltf-binary" hidden>
           </div>
         </section>
         <div class="gutter" id="gutter-right"></div>

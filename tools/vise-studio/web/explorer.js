@@ -164,6 +164,7 @@ export class ExplorerPanel {
     injectStyle();
     this.host = host;
     this.onSelect = opts.onSelect || (() => {});
+    this.onOpenFolder = opts.onOpenFolder || null;
     this.entries = [];
     this.query = "";
     this.kind = "all";
@@ -217,6 +218,14 @@ export class ExplorerPanel {
       empty.className = "vs-ex-empty";
       empty.textContent = "Point Studio at a runner or open a folder...";
       this.treeEl.appendChild(empty);
+      if (this.onOpenFolder) {
+        const open = document.createElement("button");
+        open.type = "button";
+        open.className = "vs-pill";
+        open.textContent = "Open Folder";
+        open.addEventListener("click", () => this.onOpenFolder());
+        this.treeEl.appendChild(open);
+      }
     } else if (!shown.length) {
       const empty = document.createElement("p");
       empty.className = "vs-ex-empty";

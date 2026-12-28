@@ -13,6 +13,7 @@ pub fn run() {
             commands::studio_bootstrap,
             commands::detect_runners_cmd,
             commands::browse_folder,
+            commands::pick_folder,
             commands::inspect_asset,
             commands::load_mesh_vmesh1,
             commands::load_texture_vimg1,

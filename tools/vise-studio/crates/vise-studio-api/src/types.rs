@@ -222,6 +222,9 @@ pub struct RunnerInstallDto {
     pub version: String,
     pub path: String,
     pub installed: bool,
+    /// Game folder saved in VISE Manager, when this install was read from settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

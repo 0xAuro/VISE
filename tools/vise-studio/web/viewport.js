@@ -468,6 +468,64 @@ function pedestalMesh() {
   };
 }
 
+function packRawMesh(name, raw) {
+  const count = raw.length / 8;
+  const positions = new Float32Array(count * 3);
+  const normals = new Float32Array(count * 3);
+  const uvs = new Float32Array(count * 2);
+  const indices = new Uint32Array(count);
+  for (let i = 0; i < count; i++) {
+    positions[i * 3] = raw[i * 8];
+    positions[i * 3 + 1] = raw[i * 8 + 1];
+    positions[i * 3 + 2] = raw[i * 8 + 2];
+    normals[i * 3] = raw[i * 8 + 3];
+    normals[i * 3 + 1] = raw[i * 8 + 4];
+    normals[i * 3 + 2] = raw[i * 8 + 5];
+    uvs[i * 2] = raw[i * 8 + 6];
+    uvs[i * 2 + 1] = raw[i * 8 + 7];
+    indices[i] = i;
+  }
+  return {
+    name,
+    material: "studio_demo",
+    lod: 0,
+    positions,
+    normals,
+    uvs,
+    indices,
+    joints: new Uint16Array(0),
+    weights: new Float32Array(0),
+    aabb: aabbOfPositions(positions),
+  };
+}
+
+function pushBox(raw, lo, hi) {
+  const face = (a, b, c, d) => {
+    const n = norm3(cross3(sub3(b, a), sub3(d, a)));
+    pushTri(raw, a, b, c, n, [0, 0], [1, 0], [1, 1]);
+    pushTri(raw, a, c, d, n, [0, 0], [1, 1], [0, 1]);
+  };
+  const [x0, y0, z0] = lo;
+  const [x1, y1, z1] = hi;
+  face([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]);
+  face([x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0]);
+  face([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]);
+  face([x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1]);
+  face([x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1]);
+  face([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]);
+}
+
+function proceduralCalib(kind) {
+  const raw = [];
+  if (kind === "pillar") pushBox(raw, [-0.2, -0.2, 0], [0.2, 0.2, 2.5]);
+  else if (kind === "cube") pushBox(raw, [-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]);
+  else {
+    pushBox(raw, [-0.9, -2.2, 0.25], [0.9, 2.2, 0.85]);
+    pushBox(raw, [-0.75, -0.4, 0.85], [0.75, 1.3, 1.55]);
+  }
+  return packRawMesh("calib_" + (kind || "vehicle_proxy"), raw);
+}
+
 function markerMesh() {
   const p = [];
   const n = [];
@@ -1154,6 +1212,19 @@ export class StudioViewport {
     return this._addNode(id, mesh, transform, "mesh");
   }
 
+  /** Lit calibration stand-in so the viewport is interactive before a game file is open. */
+  showProcedural(kind) {
+    for (const id of [...this._nodes.keys()]) {
+      if (String(id).startsWith("calib")) this.remove(id);
+    }
+    const mesh = proceduralCalib(kind);
+    const node = this._addNode("calib:" + kind, mesh, null, "mesh");
+    this.select(node.id);
+    this.frameSelection();
+    this.setShading("lit");
+    return node;
+  }
+
   addNode(node) {
     const id = node.id;
     const mesh = this._coerceMesh(node.mesh || node);
@@ -1183,9 +1254,10 @@ export class StudioViewport {
       aabb,
       ...trs,
       gpu,
-      color: kind === "demo" ? [0.62, 0.58, 0.7] : hashColor(mesh.material || id),
+      color: kind === "demo" || String(id).startsWith("calib") ? [0.96, 0.72, 0.84] : hashColor(mesh.material || id),
       triangles: Math.floor(mesh.indices.length / 3),
       demo: kind === "demo",
+      accent: kind === "demo" || String(id).startsWith("calib"),
     };
     node.matrix = mat4FromTRS(node.position, node.rotation, node.scale);
     this._nodes.set(id, node);
@@ -1868,11 +1940,13 @@ export class StudioViewport {
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, node.gpu.ibo);
       gl.drawElements(gl.TRIANGLES, node.gpu.indexCount, gl.UNSIGNED_INT, 0);
       this._triangles += node.triangles;
-      if (this.wireframe) {
+      if (this.wireframe || node.accent) {
         gl.useProgram(this.flatProg);
         mulMat4(this._vp, node.matrix, this._mvp);
         gl.uniformMatrix4fv(this._uFlat.MVP, false, this._mvp);
-        const wc = selected ? [0.95, 0.9, 0.62] : [0.55, 0.62, 0.78];
+        const wc = this.wireframe
+          ? (selected ? [0.95, 0.9, 0.62] : [0.55, 0.62, 0.78])
+          : [1.0, 0.62, 0.82];
         gl.uniform3fv(this._uFlat.color, wc);
         gl.bindVertexArray(node.gpu.vao);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, node.gpu.lbo);

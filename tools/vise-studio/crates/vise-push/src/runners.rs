@@ -74,7 +74,240 @@ pub fn detect_runners() -> Vec<RunnerInstallDto> {
         }
     }
 
+    let (game_dir, preferred) = absorb_saved_runners(&mut push_dir);
+    if let Some(game) = game_dir.clone() {
+        for dto in &mut found {
+            if dto.game_dir.is_none() {
+                dto.game_dir = Some(game.clone());
+            }
+        }
+        let key = game.to_ascii_lowercase();
+        if !seen.iter().any(|p| p == &key) && !is_reparse_point(Path::new(&game)) {
+            seen.push(key);
+            found.push(RunnerInstallDto {
+                runner_id: "game".into(),
+                version: "dir".into(),
+                path: game,
+                installed: true,
+                game_dir: None,
+            });
+        }
+    }
+    if let Some(idx) = found.iter().position(|dto| {
+        preferred.iter().any(|p| p.eq_ignore_ascii_case(&dto.path))
+    }) {
+        let item = found.remove(idx);
+        found.insert(0, item);
+    }
+
     found
+}
+
+/// `%LOCALAPPDATA%\VISE\manager-settings.json` plus vodka / tequila / darner / hustler configs.
+/// Returns the saved game directory and the runner paths the user already configured.
+fn absorb_saved_runners(push_dir: &mut dyn FnMut(&Path)) -> (Option<String>, Vec<String>) {
+    let mut game_dir = None;
+    let mut preferred = Vec::new();
+    if let Some(path) = manager_settings_path() {
+        if let Some((runners, game)) = read_manager_settings(&path) {
+            for dir in runners {
+                preferred.push(absolute_lexical(&dir));
+                push_dir(&dir);
+            }
+            game_dir = game;
+        }
+    }
+    for root in launcher_config_roots() {
+        for file in ["launcher-config.json", "config.json", "settings.json"] {
+            let path = root.join(file);
+            if let Some((dirs, game)) = read_launcher_config(&path) {
+                for dir in dirs {
+                    preferred.push(absolute_lexical(&dir));
+                    push_dir(&dir);
+                }
+                if game_dir.is_none() {
+                    game_dir = game;
+                }
+            }
+        }
+    }
+    (game_dir, preferred)
+}
+
+fn manager_settings_path() -> Option<PathBuf> {
+    if let Ok(over) = std::env::var("VISE_MANAGER_SETTINGS") {
+        let trimmed = over.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(local).join("VISE").join("manager-settings.json"))
+}
+
+fn launcher_config_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(extra) = std::env::var("VISE_LAUNCHER_CONFIG_DIRS") {
+        for part in extra.split(';') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                roots.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    if let Some(roaming) = std::env::var_os("APPDATA") {
+        let roaming = PathBuf::from(roaming);
+        for name in ["app.vodka.launcher", "app.tequila.launcher", "Darner"] {
+            roots.push(roaming.join(name));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        for name in ["Hustler", "Darner"] {
+            roots.push(local.join(name));
+        }
+    }
+    roots
+}
+
+#[derive(serde::Deserialize)]
+struct ManagerSettingsLite {
+    #[serde(default)]
+    game_dir: String,
+    #[serde(default)]
+    last_runner: String,
+    #[serde(default)]
+    custom_runners: Vec<String>,
+}
+
+fn read_manager_settings(path: &Path) -> Option<(Vec<PathBuf>, Option<String>)> {
+    let text = fs::read_to_string(path).ok()?;
+    let settings: ManagerSettingsLite = serde_json::from_str(&text).ok()?;
+    let mut dirs = Vec::new();
+    for item in settings.custom_runners {
+        push_saved_path(&item, &mut dirs);
+    }
+    push_saved_path(&settings.last_runner, &mut dirs);
+    let game = saved_directory(&settings.game_dir);
+    Some((dirs, game))
+}
+
+fn push_saved_path(raw: &str, dirs: &mut Vec<PathBuf>) {
+    let Some(path) = absolute_saved_path(raw) else {
+        return;
+    };
+    if path.is_dir() && !is_reparse_point(&path) {
+        dirs.push(path);
+    }
+}
+
+fn saved_directory(raw: &str) -> Option<String> {
+    let path = absolute_saved_path(raw)?;
+    if !path.is_dir() || is_reparse_point(&path) {
+        return None;
+    }
+    Some(absolute_lexical(&path))
+}
+
+fn absolute_saved_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains("..") {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return None;
+    }
+    Some(path)
+}
+
+fn read_launcher_config(path: &Path) -> Option<(Vec<PathBuf>, Option<String>)> {
+    if !path.is_file() || is_reparse_point(path) {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let mut dirs = Vec::new();
+    let mut game = None;
+    walk_config(&value, 0, &mut dirs, &mut game);
+    if dirs.is_empty() && game.is_none() {
+        return None;
+    }
+    Some((dirs, game))
+}
+
+fn walk_config(value: &serde_json::Value, depth: u8, dirs: &mut Vec<PathBuf>, game: &mut Option<String>) {
+    if depth > 6 {
+        return;
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                if is_game_key(key) {
+                    if let Some(raw) = child.as_str() {
+                        if game.is_none() {
+                            *game = saved_directory(raw);
+                        }
+                    }
+                }
+                if let Some(raw) = child.as_str() {
+                    consider_launcher_string(raw, dirs);
+                }
+                walk_config(child, depth + 1, dirs, game);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items.iter().take(32) {
+                if let Some(raw) = child.as_str() {
+                    consider_launcher_string(raw, dirs);
+                }
+                walk_config(child, depth + 1, dirs, game);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_game_key(key: &str) -> bool {
+    matches!(
+        key,
+        "game_dir" | "gameDir" | "gamePath" | "game_path" | "gtaDir" | "gta_dir"
+    )
+}
+
+fn consider_launcher_string(raw: &str, dirs: &mut Vec<PathBuf>) {
+    let Some(path) = absolute_saved_path(raw) else {
+        return;
+    };
+    let dir = if path.is_file() {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !name.ends_with(".exe") {
+            return;
+        }
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        parent.to_path_buf()
+    } else if path.is_dir() {
+        path
+    } else {
+        return;
+    };
+    if is_reparse_point(&dir) {
+        return;
+    }
+    if dirs.iter().any(|d| d == &dir) {
+        return;
+    }
+    dirs.push(dir);
 }
 
 /// Classify one directory. Does not follow the directory if it is a link.
@@ -124,6 +357,7 @@ pub fn inspect_runner_dir(dir: &Path) -> StudioResult<RunnerInstallDto> {
         version,
         path,
         installed: true,
+        game_dir: None,
     })
 }
 
@@ -333,6 +567,9 @@ use std::os::windows::fs::MetadataExt;
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::Mutex;
+
+    static DETECT_LOCK: Mutex<()> = Mutex::new(());
 
     fn touch(path: &Path) {
         if let Some(parent) = path.parent() {
@@ -432,6 +669,7 @@ mod tests {
 
     #[test]
     fn detect_runners_honors_scan_dirs() {
+        let _guard = DETECT_LOCK.lock().unwrap();
         let root = temp_root("scan");
         let teq = root.join("Teq");
         fs::create_dir_all(&teq).unwrap();
@@ -440,6 +678,63 @@ mod tests {
         let found = detect_runners();
         std::env::remove_var("VISE_PUSH_SCAN_DIRS");
         assert!(found.iter().any(|d| d.runner_id == "tequila" && d.path.to_ascii_lowercase().contains("teq")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_runners_reads_manager_settings_and_launcher_configs() {
+        let _guard = DETECT_LOCK.lock().unwrap();
+        let root = temp_root("mgr");
+        let custom = root.join("customrun");
+        fs::create_dir_all(custom.join("mods").join("stream")).unwrap();
+        touch(&custom.join("vise.ini"));
+        let game = root.join("gamefiles");
+        fs::create_dir_all(&game).unwrap();
+        touch(&game.join("vehicles.rpf"));
+        let settings = root.join("manager-settings.json");
+        fs::write(
+            &settings,
+            serde_json::json!({
+                "custom_runners": [custom],
+                "last_runner": custom,
+                "game_dir": game,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let vodka = root.join("app.vodka.launcher");
+        fs::create_dir_all(&vodka).unwrap();
+        let vdir = root.join("VodkaRun");
+        fs::create_dir_all(&vdir).unwrap();
+        touch(&vdir.join("vodka.exe"));
+        fs::write(
+            vodka.join("launcher-config.json"),
+            serde_json::json!({
+                "paths": { "larpExe": vdir.join("vodka.exe"), "gameDir": game }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::env::set_var("VISE_MANAGER_SETTINGS", &settings);
+        std::env::set_var("VISE_LAUNCHER_CONFIG_DIRS", &vodka);
+        let found = detect_runners();
+        std::env::remove_var("VISE_MANAGER_SETTINGS");
+        std::env::remove_var("VISE_LAUNCHER_CONFIG_DIRS");
+
+        assert!(
+            found.iter().any(|d| d.runner_id == "custom"),
+            "{found:?}"
+        );
+        assert!(found.iter().any(|d| d.runner_id == "vodka"), "{found:?}");
+        assert!(
+            found.iter().any(|d| {
+                d.path.eq_ignore_ascii_case(&game.display().to_string())
+                    || d.game_dir.as_ref().is_some_and(|g| g.eq_ignore_ascii_case(&game.display().to_string()))
+            }),
+            "{found:?}"
+        );
+        assert_eq!(found[0].runner_id, "custom");
         let _ = fs::remove_dir_all(&root);
     }
 }

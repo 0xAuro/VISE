@@ -76,6 +76,7 @@ function injectStyle() {
       background: rgba(12, 10, 20, .55);
       display: flex; justify-content: center; padding-top: 12vh;
     }
+    .vs-pal-back[hidden] { display: none !important; }
     .vs-pal {
       width: min(640px, calc(100vw - 32px)); max-height: min(480px, 70vh);
       background: #1e1c2e; color: #faf8fc; border: 1px solid rgba(255,255,255,.16);
@@ -139,18 +140,24 @@ export class CommandPalette {
     this.list = this.back.querySelector(".vs-pal-list");
     document.body.appendChild(this.back);
     this.onKey = (ev) => this.handleKey(ev);
-    document.addEventListener("keydown", this.onKey);
+    document.addEventListener("keydown", this.onKey, true);
     this.input.addEventListener("input", () => {
       this.active = 0;
       this.refresh();
     });
+    this.card = this.back.querySelector(".vs-pal");
     this.back.addEventListener("mousedown", (ev) => {
       if (ev.target === this.back) this.closePalette();
     });
+    this.back.addEventListener("click", (ev) => {
+      if (ev.target === this.back) this.closePalette();
+    });
+    this.card.addEventListener("mousedown", (ev) => ev.stopPropagation());
+    this.closePalette();
   }
 
   destroy() {
-    document.removeEventListener("keydown", this.onKey);
+    document.removeEventListener("keydown", this.onKey, true);
     this.back.remove();
   }
 
