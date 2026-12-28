@@ -13,17 +13,18 @@
 | Every frame, `0x04F13990` walks the tree via `0x0008EE80` and calls `0x04DDA0F0(node, ctx)` at call site `0x0008EE95` (`E8 56 B2 D4 04`) to compute `node->evaluatedState` (`+0x04`). | `hooked`, `seen`, 2026-12-28 |
 | When `([node + 0x04] & 0x0A) != 0` (`0x2` hidden or `0x8` dynamic-hidden), child recursion is skipped and `0x04F4E2C0` propagates hidden state to descendants. | `static`, `hooked`, `seen`, 2026-12-28 |
 | Pushing `REVEAL_HUD` (`0x1E98871D`) into `CHudContextManager` (`image+0x0A02D008`) affects 21 separate nodes at once (including Dynamic Minimap, meters, cash, weapon/ammo, compass, and clock). Overriding a single `HudVisNode::evaluatedState` at `0x0008EE95` isolates individual elements. | `read`, `hooked`, `seen`, 2026-12-28 |
-| 17 `HudVisNode` component IDs were mapped visually in game, plus all 8 non-root container parents (`3, 4, 38, 40, 42, 59, 68, 78`) and 5 standalone roots (`120..124`). | `read`, `hooked`, `seen`, 2026-12-28..29 |
-| Node `116` (minimap clock) displays the reveal snapshot at `g_ClockDataModel + 0x0A0` (`image+0x074F8B18`). Calling `UpdateRevealClock` (`0x023B1790`) refreshes that snapshot so a permanently visible minimap clock ticks live every in-game minute. | `called`, `seen`, 2026-12-28 |
+| 17 `HudVisNode` component IDs were mapped visually in game, plus all 8 non-root container parents (`3, 4, 38, 40, 42, 59, 68, 78`) holding 28 depth-2 children. | `read`, `hooked`, `seen`, 2026-12-28..29 |
+| Node `116` (minimap clock) displays the reveal snapshot at `*(void**)(image + 0x074F8B18) + 0x0A0` (dereferenced `g_ClockDataModel` pointer). Calling `UpdateRevealClock` (`0x023B1790`) refreshes that snapshot so a permanently visible minimap clock ticks live every in-game minute. | `called`, `seen`, 2026-12-28 |
 
 ---
 
 ## 1. `g_HudVisibilityTree` and `HudVisNode` layout
 
-`image+0x078AEED0` holds a pointer to the HUD visibility tree manager. Starting at `[mgr + 0x20]`, there is a 125-entry pointer table (`slot * 8`, indices `0..124`, `0x7D` entries). In live freeroam (`read`, 2026-12-29), 98 slots are populated with unique `HudVisNode` objects:
+`image+0x078AEED0` holds a pointer to the HUD visibility tree manager. Starting at `[mgr + 0x20]`, there is a 125-entry direct-lookup pointer table (`slot * 8`, indices `0..124`, `0x7D` entries). In live freeroam (`read`, 2026-12-29), 98 slots are populated with unique `HudVisNode` objects:
 
-- Slot `0` (`componentId = 0`, `ROOT`) has 69 direct children and 92 total descendants covering gameplay HUD elements (`1..119`).
-- Slots `120..124` are 5 standalone top-level roots (`depth = 0`, no parent under `0`).
+- `ROOT` (`componentId = 0`, slot `0`) reports `childCount = 69` direct children.
+- 8 of those direct children (`3, 4, 38, 40, 42, 59, 68, 78`) are container nodes holding `28` depth-2 children (`9 + 9 + 2 + 1 + 1 + 4 + 1 + 1`), accounting for all `1 + 69 + 28 = 98` populated nodes.
+- Note: our tree walker capped child-array traversal at 64 entries per node, so `ROOT->children[0..63]` (64 direct children + their 28 depth-2 children) were walked via `ROOT` while slots `120..124` (the remaining 5 populated nodes) were read directly from `[mgr + 0x20 + slot * 8]` (see Not confirmed).
 
 Each `HudVisNode` is `0x40` bytes (`read` and `static`, 2026-12-28..29):
 
@@ -154,7 +155,7 @@ Calling `UpdateRevealClock(*(void**)(image + 0x074F8B18))` periodically (e.g. ev
 
 - The remaining 81 populated `HudVisNode` IDs outside the 17 visually confirmed above were dumped structurally (`parent`, `defaultState`, rules) on 2026-12-29, but have not been individually labeled on screen.
 - What `41`, `44`, `64`, `82`, and `83` draw under their triggering gameplay conditions (e.g. underwater, wanted, mission states) was not tested.
-- Standalone root slots `120..124` (most gated on `0xC33BAD30`) were not forced on screen; `121` and `122` share secondary context hashes with `7` (BuckMe) and `9` (Stash), suggesting pause/menu currency overlays, but that is inferred from rules rather than observed.
+- Slots `120..124` were read directly from `[mgr + 0x20 + slot * 8]` because our tree walker capped child-array iteration at 64 entries (`ROOT` has `childCount = 69`, and `1 + 69 + 28 = 98` matches the populated slot count). That `120..124` are `ROOT->children[64..68]` rather than separate roots is inferred from the count rather than walked via `ROOT->children`; none of `120..124` were forced on screen (`121` and `122` share secondary context hashes with `7` BuckMe and `9` Stash, suggesting pause/menu currency overlays).
 - Whether `UpdateRevealClock` is needed for node `76` (`corner_clock`) independently of `116` was not isolated: both ticked live with `UpdateRevealClock` active.
 
 ## 6. See also

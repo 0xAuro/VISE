@@ -87,7 +87,7 @@ Because `camDampedSpring::Update` (`0x0548EE10`) is shared with player movement 
 
 - **Live stock parameters (`read` via hook at `0x00A82304`, 2026-12-28):** `springConstant = 100.0` (natural angular frequency `omega_0 = sqrt(k) = 10 rad/s`), `dampingRatio = 1.0` (critically damped), `useRealTime = 1`.
 - **Scaling:** Increasing `springConstant` (e.g. `3162.0` with `dampingRatio = 1.0`) produces visibly faster, critically damped rotation with no overshoot (`hooked`, `seen`, 2026-12-28).
-- **Instant snap:** At `0x0548EF61 -> 0x0548F074`, `camDampedSpring::Update` checks `springConstant < 1e-6` and executes an exact snap (`m_result = target`, `m_velocity = 0`). Passing `springConstant = 0.0f` at `0x00A82304` locks minimap rotation 1:1 to camera heading with zero lag (`hooked`, `seen`, 2026-12-28).
+- **Instant snap:** At `0x0548EF61 -> 0x0548F074`, `camDampedSpring::Update` checks `springConstant < 1e-6` and executes an exact snap (`m_result = target`, `m_velocity = 0`). Passing `springConstant = 0.0f` at `0x00A82304` snaps the spring output 1:1 to camera heading before downstream North-Up and `LOCK_MINIMAP_ANGLE` overrides, giving zero-lag 1:1 minimap rotation whenever those overrides are inactive (`hooked`, `seen`, 2026-12-28).
 
 ---
 
