@@ -1,0 +1,534 @@
+﻿//! RBF0 files (the game's binary XML: menu and HUD layouts, credits, tuning) to XML and back.
+//! The layout is in docs/FORMAT.md ("RBF0"). The whole file is rebuilt from the XML, so values,
+//! strings, elements and attributes can be added, changed and removed; an unedited XML gives the
+//! file's own bytes (`to_xml` checks that for every file it converts).
+//!
+//! The XML is `<rbf version="1">` around the one root element. An attribute value is text; a
+//! number or flag carries its kind as a prefix (`int:12`, `float:0.5`, `bool:true`), a string that
+//! itself begins with a prefix gets `str:`. A node the file stores as one token (an element that
+//! has only `value`, or only `x`, `y`, `z`, and nothing inside) is written the same way. Text is
+//! the element's content; text that is not text, and text beside child elements, is
+//! `<rbf-bytes>` (hex) and `<rbf-text>`.
+
+use anyhow::{bail, ensure, Context, Result};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+pub const MAGIC: &[u8] = b"RBF0";
+const KINDS: [&str; 4] = ["int:", "float:", "bool:", "str:"];
+/// Elements nested in elements, either way; the deepest of the game's files has 37. Recursion needs a bound
+/// so that a damaged file or a hand-made XML is an error, not a stack overflow.
+const MAX_DEPTH: usize = 256;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Value {
+    Str(Vec<u8>),
+    Int(i64),
+    /// a double, or a float widened to one when the file has no version
+    Float(f64),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Item {
+    Elem(Elem),
+    /// a node stored as one token: type 1 (int), 2/3 (true, false) or 4 (float)
+    Leaf(String, Value),
+    /// type 5: three floats
+    Vec3(String, [f32; 3]),
+    Text(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Elem {
+    name: String,
+    attrs: Vec<(String, Value)>,
+    kids: Vec<Item>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Doc {
+    /// the u16 after the 0xFFFB token; None when the file has no such token
+    version: Option<u16>,
+    root: Elem,
+}
+
+impl Doc {
+    /// Integers and floats are 8 bytes only when the version is 1, else 4.
+    fn wide(&self) -> bool {
+        self.version == Some(1)
+    }
+}
+
+// ---- bytes to tree ----
+
+struct Rd<'a> {
+    d: &'a [u8],
+    p: usize,
+    names: Vec<String>,
+    wide: bool,
+    depth: usize,
+}
+
+impl<'a> Rd<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let b = self.d.get(self.p..self.p.saturating_add(n)).with_context(|| format!("offset {}: the file ends inside a {n}-byte field", self.p))?;
+        self.p += n;
+        Ok(b)
+    }
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    /// A token: (the u16, node type, name id). 0xFFFE is followed by a u32 of type in the top 4 bits and id.
+    fn token(&mut self) -> Result<(u16, u16, u32)> {
+        let t = self.u16()?;
+        if t == 0xFFFE {
+            let x = self.u32()?;
+            return Ok((t, (x >> 28) as u16, x & 0xFFF_FFFF));
+        }
+        Ok((t, t >> 12, (t & 0xFFF) as u32))
+    }
+    /// The name a token stands for; a name's first use is followed by its length and bytes.
+    fn name(&mut self, id: u32) -> Result<String> {
+        if id as usize == self.names.len() {
+            let n = self.u16()? as usize;
+            let s = String::from_utf8(self.take(n)?.to_vec()).context("a name is not UTF-8")?;
+            self.names.push(s);
+        }
+        self.names.get(id as usize).cloned().with_context(|| format!("offset {}: name {id} is used before it is defined", self.p))
+    }
+    fn num(&mut self, float: bool) -> Result<Value> {
+        Ok(match (self.wide, float) {
+            (true, false) => Value::Int(i64::from_le_bytes(self.take(8)?.try_into().unwrap())),
+            (true, true) => Value::Float(f64::from_le_bytes(self.take(8)?.try_into().unwrap())),
+            (false, false) => Value::Int(i32::from_le_bytes(self.take(4)?.try_into().unwrap()) as i64),
+            (false, true) => Value::Float(f32::from_le_bytes(self.take(4)?.try_into().unwrap()) as f64),
+        })
+    }
+    /// An element after its name token: two words the game reads and drops (0 in every file seen), the
+    /// attribute count, the attributes, then the nodes up to 0xFFFF.
+    fn elem(&mut self, name: String) -> Result<Elem> {
+        self.depth += 1;
+        ensure!(self.depth <= MAX_DEPTH, "offset {}: <{name}> is nested more than {MAX_DEPTH} deep", self.p);
+        let e = self.elem_in(name);
+        self.depth -= 1;
+        e
+    }
+    fn elem_in(&mut self, name: String) -> Result<Elem> {
+        let at = self.p;
+        let (a, b, n) = (self.u16()?, self.u16()?, self.u16()?);
+        ensure!(a == 0 && b == 0, "offset {at}: <{name}> has the words {a:#x}, {b:#x} where the game's files have 0; their meaning is not known");
+        let mut attrs = Vec::new();
+        for _ in 0..n {
+            let (_, ty, id) = self.token()?;
+            let an = self.name(id)?;
+            let v = match ty {
+                1 => self.num(false)?,
+                2 => Value::Bool(true),
+                3 => Value::Bool(false),
+                4 => self.num(true)?,
+                6 => {
+                    let l = self.u16()? as usize;
+                    Value::Str(self.take(l)?.to_vec())
+                }
+                _ => bail!("offset {}: attribute {an} of <{name}> has type {ty}, not known", self.p),
+            };
+            attrs.push((an, v));
+        }
+        let mut kids = Vec::new();
+        loop {
+            let (t, ty, id) = self.token()?;
+            match t {
+                0xFFFF => return Ok(Elem { name, attrs, kids }),
+                0xFFFD => {
+                    let l = self.u32()? as usize;
+                    kids.push(Item::Text(self.take(l)?.to_vec()));
+                }
+                0xFFFB | 0xFFFC => bail!("offset {}: token {t:#06x} inside <{name}> (a header or comment) is not supported", self.p - 2),
+                _ => {
+                    let n = self.name(id)?;
+                    kids.push(match ty {
+                        0 => Item::Elem(self.elem(n)?),
+                        1 | 4 => Item::Leaf(n, self.num(ty == 4)?),
+                        2 | 3 => Item::Leaf(n, Value::Bool(ty == 2)),
+                        5 => {
+                            let mut v = [0f32; 3];
+                            for x in &mut v {
+                                *x = f32::from_le_bytes(self.take(4)?.try_into().unwrap());
+                            }
+                            Item::Vec3(n, v)
+                        }
+                        _ => bail!("offset {}: node <{n}> has type {ty}, not known", self.p),
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Doc {
+    fn parse(d: &[u8]) -> Result<Doc> {
+        ensure!(d.starts_with(MAGIC), "not an RBF0 file");
+        let mut r = Rd { d, p: 4, names: Vec::new(), wide: false, depth: 0 };
+        let mut version = None;
+        if d.get(4..6) == Some(&[0xFB, 0xFF]) {
+            r.p = 6;
+            version = Some(r.u16()?);
+            r.wide = version == Some(1);
+        }
+        let (_, ty, id) = r.token()?;
+        ensure!(ty == 0, "offset {}: the root is not an element", r.p);
+        let name = r.name(id)?;
+        let root = r.elem(name)?;
+        ensure!(r.p == d.len(), "offset {}: {} bytes follow the root element", r.p, d.len() - r.p);
+        Ok(Doc { version, root })
+    }
+}
+
+// ---- tree to bytes ----
+
+struct Wr {
+    out: Vec<u8>,
+    ids: HashMap<String, u32>,
+    wide: bool,
+}
+
+impl Wr {
+    fn token(&mut self, ty: u16, name: &str) -> Result<()> {
+        ensure!(name.len() <= 0xFFFF, "a name of {} bytes is longer than the format's 65,535", name.len());
+        let len = self.ids.len() as u32;
+        let new = !self.ids.contains_key(name);
+        let id = *self.ids.entry(name.to_string()).or_insert(len);
+        if id <= 0xFFF {
+            self.out.extend_from_slice(&((ty << 12) | id as u16).to_le_bytes());
+        } else {
+            self.out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+            self.out.extend_from_slice(&(((ty as u32) << 28) | id).to_le_bytes());
+        }
+        if new {
+            self.out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            self.out.extend_from_slice(name.as_bytes());
+        }
+        Ok(())
+    }
+    fn num(&mut self, v: &Value, what: &str) -> Result<()> {
+        match (v, self.wide) {
+            (Value::Int(i), true) => self.out.extend_from_slice(&i.to_le_bytes()),
+            (Value::Int(i), false) => self.out.extend_from_slice(&i32::try_from(*i).with_context(|| format!("{what}: {i} does not fit the 4 bytes of a file without version 1"))?.to_le_bytes()),
+            (Value::Float(f), true) => self.out.extend_from_slice(&f.to_le_bytes()),
+            (Value::Float(f), false) => self.out.extend_from_slice(&(*f as f32).to_le_bytes()),
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+    fn elem(&mut self, e: &Elem) -> Result<()> {
+        self.token(0, &e.name)?;
+        ensure!(e.attrs.len() <= 0xFFFF, "<{}> has {} attributes, the format holds 65,535", e.name, e.attrs.len());
+        self.out.extend_from_slice(&[0; 4]);
+        self.out.extend_from_slice(&(e.attrs.len() as u16).to_le_bytes());
+        for (n, v) in &e.attrs {
+            let what = format!("<{}> {n}", e.name);
+            match v {
+                Value::Int(_) => self.token(1, n)?,
+                Value::Bool(b) => self.token(if *b { 2 } else { 3 }, n)?,
+                Value::Float(_) => self.token(4, n)?,
+                Value::Str(_) => self.token(6, n)?,
+            }
+            match v {
+                Value::Str(s) => {
+                    ensure!(s.len() <= 0xFFFF, "{what}: a string of {} bytes is longer than the format's 65,535", s.len());
+                    self.out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+                    self.out.extend_from_slice(s);
+                }
+                Value::Bool(_) => {}
+                _ => self.num(v, &what)?,
+            }
+        }
+        for k in &e.kids {
+            match k {
+                Item::Elem(c) => self.elem(c)?,
+                Item::Leaf(n, v) => {
+                    self.token(match v { Value::Int(_) => 1, Value::Bool(true) => 2, Value::Bool(false) => 3, _ => 4 }, n)?;
+                    if !matches!(v, Value::Bool(_)) {
+                        self.num(v, &format!("<{n}>"))?;
+                    }
+                }
+                Item::Vec3(n, v) => {
+                    self.token(5, n)?;
+                    for x in v {
+                        self.out.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                Item::Text(t) => {
+                    self.out.extend_from_slice(&0xFFFDu16.to_le_bytes());
+                    self.out.extend_from_slice(&u32::try_from(t.len()).context("a text of 4 GiB or more")?.to_le_bytes());
+                    self.out.extend_from_slice(t);
+                }
+            }
+        }
+        self.out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        Ok(())
+    }
+}
+
+impl Doc {
+    fn bytes(&self) -> Result<Vec<u8>> {
+        let mut w = Wr { out: MAGIC.to_vec(), ids: HashMap::new(), wide: self.wide() };
+        if let Some(v) = self.version {
+            w.out.extend_from_slice(&[0xFB, 0xFF]);
+            w.out.extend_from_slice(&v.to_le_bytes());
+        }
+        w.elem(&self.root)?;
+        Ok(w.out)
+    }
+}
+
+// ---- tree to XML ----
+
+fn xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
+/// A name as an XML name: letters, digits and `_` stay; any other character (a `:`, a
+/// space, a hyphen) becomes `_xHHHH_` with its code point in hex, as OOXML does, and so does a
+/// leading digit, and a `_` that begins what looks like such an escape.
+fn enc_name(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for (i, c) in s.char_indices() {
+        let looks = c == '_' && dec_at(&s[i..]).is_some();
+        if (c.is_ascii_alphabetic() || c == '_' || (c.is_ascii_digit() && i > 0)) && !looks {
+            o.push(c);
+        } else {
+            let _ = write!(o, "_x{:04X}_", c as u32);
+        }
+    }
+    o
+}
+
+/// The character an escape `_xHHHH_` (4 to 6 hex digits) at the start of `s` stands for.
+fn dec_at(s: &str) -> Option<(char, usize)> {
+    let h = s.strip_prefix("_x")?;
+    let n = h.find('_').filter(|n| (4..=6).contains(n) && h[..*n].bytes().all(|b| b.is_ascii_hexdigit()))?;
+    Some((char::from_u32(u32::from_str_radix(&h[..n], 16).ok()?)?, n + 3))
+}
+
+fn dec_name(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        match dec_at(&s[i..]) {
+            Some((c, n)) => { o.push(c); i += n }
+            None => { let c = s[i..].chars().next().unwrap(); o.push(c); i += c.len_utf8() }
+        }
+    }
+    o
+}
+
+fn esc(s: &str, attr: bool) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' if attr => o.push_str("&quot;"),
+            '\r' => o.push_str("&#13;"),
+            '\t' | '\n' if attr => { let _ = write!(o, "&#{};", c as u32); }
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+fn show_f(f: f64, wide: bool) -> String {
+    // a number the shortest text of which reads back to the same bits; others as their bits
+    if wide {
+        if f.is_finite() { format!("{f:?}") } else { format!("0x{:016X}", f.to_bits()) }
+    } else if (f as f32).is_finite() {
+        format!("{:?}", f as f32)
+    } else {
+        format!("0x{:08X}", (f as f32).to_bits())
+    }
+}
+
+fn show(v: &Value, wide: bool, what: &str) -> Result<String> {
+    Ok(match v {
+        Value::Int(i) => format!("int:{i}"),
+        Value::Float(f) => format!("float:{}", show_f(*f, wide)),
+        Value::Bool(b) => format!("bool:{b}"),
+        Value::Str(s) => {
+            let t = std::str::from_utf8(s).with_context(|| format!("{what}: the string is not UTF-8"))?;
+            ensure!(t.chars().all(xml_char), "{what}: the string holds a character XML cannot carry");
+            if KINDS.iter().any(|k| t.starts_with(k)) { format!("str:{t}") } else { t.to_string() }
+        }
+    })
+}
+
+/// Text that XML can carry as it is: UTF-8, one NUL at the end and none else.
+fn plain(t: &[u8]) -> Option<&str> {
+    let s = t.strip_suffix(&[0])?;
+    std::str::from_utf8(s).ok().filter(|s| !s.contains('\0') && s.chars().all(xml_char))
+}
+
+fn xml_item(x: &mut String, k: &Item, wide: bool, depth: usize) -> Result<()> {
+    let pad = "  ".repeat(depth);
+    match k {
+        Item::Elem(e) => xml_elem(x, e, wide, depth)?,
+        Item::Leaf(n, v) => {
+            let en = enc_name(n);
+            let _ = writeln!(x, "{pad}<{en} value=\"{}\"/>", esc(&show(v, wide, n)?, true));
+        }
+        Item::Vec3(n, v) => {
+            let n = enc_name(n);
+            let f = |a: f32| show_f(a as f64, false);
+            let _ = writeln!(x, "{pad}<{n} x=\"float:{}\" y=\"float:{}\" z=\"float:{}\"/>", f(v[0]), f(v[1]), f(v[2]));
+        }
+        Item::Text(t) => match plain(t) {
+            Some(s) => { let _ = writeln!(x, "{pad}<rbf-text>{}</rbf-text>", esc(s, false)); }
+            None => {
+                let hex: Vec<String> = t.iter().map(|b| format!("{b:02x}")).collect();
+                let _ = writeln!(x, "{pad}<rbf-bytes>{}</rbf-bytes>", hex.join(" "));
+            }
+        },
+    }
+    Ok(())
+}
+
+fn xml_elem(x: &mut String, e: &Elem, wide: bool, depth: usize) -> Result<()> {
+    let name = enc_name(&e.name);
+    let pad = "  ".repeat(depth);
+    let _ = write!(x, "{pad}<{name}");
+    for (n, v) in &e.attrs {
+        let _ = write!(x, " {}=\"{}\"", enc_name(n), esc(&show(v, wide, &format!("<{}> {n}", e.name))?, true));
+    }
+    match e.kids.as_slice() {
+        [] => x.push_str("/>\n"),
+        // the usual case: one text, written inline
+        [Item::Text(t)] if plain(t).is_some_and(|s| !s.is_empty()) => {
+            let _ = writeln!(x, ">{}</{name}>", esc(plain(t).unwrap(), false));
+        }
+        kids => {
+            x.push_str(">\n");
+            for k in kids {
+                xml_item(x, k, wide, depth + 1)?;
+            }
+            let _ = writeln!(x, "{pad}</{name}>");
+        }
+    }
+    Ok(())
+}
+
+/// The XML of an RBF0 file. The XML is read back and written again before it is returned: a file
+/// that would not come back byte for byte is refused, with the reason.
+pub fn to_xml(d: &[u8]) -> Result<String> {
+    let doc = Doc::parse(d)?;
+    let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- RBF0 data (vicerpf): values, strings and elements may be edited; the layout is in docs/FORMAT.md -->\n<rbf");
+    if let Some(v) = doc.version {
+        let _ = write!(x, " version=\"{v}\"");
+    }
+    x.push_str(">\n");
+    xml_elem(&mut x, &doc.root, doc.wide(), 1)?;
+    x.push_str("</rbf>\n");
+    let back = apply(&x).context("the XML does not read back")?;
+    if back != d {
+        let at = back.iter().zip(d).take_while(|(a, b)| a == b).count();
+        bail!("the file would not come back byte for byte from its XML (first difference at offset {at}; it holds a form vicerpf does not write the way the file has it)");
+    }
+    Ok(x)
+}
+
+// ---- XML to tree ----
+
+fn read_value(s: &str, wide: bool) -> Result<Value> {
+    let bad = || format!("{s:?} is not a value of its kind");
+    Ok(if let Some(t) = s.strip_prefix("int:") {
+        Value::Int(t.parse::<i64>().with_context(bad)?)
+    } else if let Some(t) = s.strip_prefix("float:") {
+        let hex = t.strip_prefix("0x");
+        Value::Float(match (hex, wide) {
+            (Some(h), true) => f64::from_bits(u64::from_str_radix(h, 16).with_context(bad)?),
+            (Some(h), false) => f32::from_bits(u32::from_str_radix(h, 16).with_context(bad)?) as f64,
+            (None, true) => t.parse::<f64>().with_context(bad)?,
+            (None, false) => t.parse::<f32>().with_context(bad)? as f64,
+        })
+    } else if let Some(t) = s.strip_prefix("bool:") {
+        Value::Bool(match t { "true" => true, "false" => false, _ => bail!(bad()) })
+    } else {
+        Value::Str(s.strip_prefix("str:").unwrap_or(s).as_bytes().to_vec())
+    })
+}
+
+fn read_elem(n: roxmltree::Node, wide: bool, depth: usize) -> Result<Elem> {
+    let name = dec_name(n.tag_name().name());
+    ensure!(depth <= MAX_DEPTH, "<{name}> (line {}) is nested more than {MAX_DEPTH} deep", n.document().text_pos_at(n.range().start).row);
+    let at = |n: roxmltree::Node| n.document().text_pos_at(n.range().start).row;
+    let mut attrs = Vec::new();
+    for a in n.attributes() {
+        attrs.push((dec_name(a.name()), read_value(a.value(), wide).with_context(|| format!("<{name}> {} (line {})", a.name(), at(n)))?));
+    }
+    let mut kids = Vec::new();
+    let has_elems = n.children().any(|c| c.is_element());
+    let text: String = n.children().filter(|c| c.is_text()).filter_map(|c| c.text()).collect();
+    if !has_elems {
+        if !text.is_empty() {
+            kids.push(Item::Text([text.as_bytes(), &[0]].concat()));
+        }
+    } else {
+        ensure!(text.trim().is_empty(), "<{name}> (line {}) has text beside elements; put the text in <rbf-text>", at(n));
+        for c in n.children().filter(|c| c.is_element()) {
+            kids.push(read_item(c, wide, depth + 1)?);
+        }
+    }
+    Ok(Elem { name, attrs, kids })
+}
+
+fn read_item(n: roxmltree::Node, wide: bool, depth: usize) -> Result<Item> {
+    let tag = n.tag_name().name();
+    let line = || n.document().text_pos_at(n.range().start).row;
+    match tag {
+        "rbf-text" => {
+            ensure!(n.attributes().next().is_none() && !n.children().any(|c| c.is_element()), "<rbf-text> (line {}) holds attributes or elements", line());
+            let t: String = n.children().filter_map(|c| c.text()).collect();
+            Ok(Item::Text([t.as_bytes(), &[0]].concat()))
+        }
+        "rbf-bytes" => {
+            let t: String = n.children().filter_map(|c| c.text()).collect();
+            let h: Vec<u8> = t.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+            ensure!(h.len() % 2 == 0 && h.iter().all(u8::is_ascii_hexdigit) && !n.children().any(|c| c.is_element()), "<rbf-bytes> (line {}) is not pairs of hex digits", line());
+            Ok(Item::Text(h.chunks(2).map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap()).collect()))
+        }
+        _ => {
+            ensure!(!tag.starts_with("rbf-"), "<{tag}> (line {}): names beginning rbf- are the file's own", line());
+            let e = read_elem(n, wide, depth)?;
+            // the forms the game stores as one token (see the module comment)
+            let names: Vec<&str> = e.attrs.iter().map(|a| a.0.as_str()).collect();
+            Ok(match (e.kids.is_empty(), names.as_slice(), e.attrs.iter().map(|a| &a.1).collect::<Vec<_>>().as_slice()) {
+                (true, ["value"], [Value::Int(_) | Value::Float(_) | Value::Bool(_)]) => Item::Leaf(e.name, e.attrs[0].1.clone()),
+                (true, ["x", "y", "z"], [Value::Float(a), Value::Float(b), Value::Float(c)]) => Item::Vec3(e.name, [*a as f32, *b as f32, *c as f32]),
+                _ => Item::Elem(e),
+            })
+        }
+    }
+}
+
+/// The RBF0 file for `xml` (as `to_xml` wrote it, edited).
+pub fn apply(xml: &str) -> Result<Vec<u8>> {
+    let x = roxmltree::Document::parse(xml).context("reading the XML")?;
+    let r = x.root_element();
+    ensure!(r.tag_name().name() == "rbf", "the XML's root element is <{}>, not <rbf>", r.tag_name().name());
+    let version = r.attribute("version").map(|v| v.parse::<u16>().with_context(|| format!("version {v:?} is not a number up to 65,535"))).transpose()?;
+    // the game's reader takes any word, but every game file has 1 or none, and what another means is not known
+    ensure!(matches!(version, None | Some(1)), "<rbf version=\"{}\">: the game's files have version 1 (8-byte numbers) or no version (4-byte numbers); give one of those", version.unwrap_or(0));
+    let mut kids = r.children().filter(|c| c.is_element());
+    let (Some(root), None) = (kids.next(), kids.next()) else { bail!("<rbf> must hold exactly one element") };
+    ensure!(!r.children().any(|c| c.is_text() && !c.text().unwrap_or("").trim().is_empty()), "<rbf> holds text");
+    let root = match read_item(root, version == Some(1), 1)? {
+        Item::Elem(e) => e,
+        _ => bail!("the root <{}> is not an element with content or attributes of its own", root.tag_name().name()),
+    };
+    Doc { version, root }.bytes()
+}
+
