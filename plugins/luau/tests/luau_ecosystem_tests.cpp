@@ -6113,12 +6113,12 @@ bool require_and_config_limits()
         CHECK(from_dot.max_source_bytes == 8192u);
         CHECK(from_dot.max_storage_bytes == 12288u);
 
-        // Symlinked scripts_dir must be rejected even with a trailing separator.
+        // A linked scripts_dir resolves modules like the folder it points to.
         const auto sym_scripts = dir.path.parent_path() / (dir.path.filename().string() + "-sym");
         std::filesystem::create_directory_symlink(dir.path, sym_scripts, ec);
         if (!ec) {
-            CHECK(!vise::luau::resolve_module_path(sym_scripts, "math_helpers").has_value());
-            CHECK(!vise::luau::resolve_module_path(sym_scripts / "", "math_helpers").has_value());
+            CHECK(vise::luau::resolve_module_path(sym_scripts, "math_helpers").has_value() ==
+                  vise::luau::resolve_module_path(dir.path, "math_helpers").has_value());
             std::error_code rm_ec;
             std::filesystem::remove(sym_scripts, rm_ec);
         }
@@ -9246,7 +9246,7 @@ bool directory_watch_unit_tests()
         CHECK(watch.oversized().empty());
     }
 
-    // 3. Symlinked watch directory must be rejected even with a trailing separator.
+    // 3. A linked watch directory loads the scripts of the folder it points to.
     {
         TempDir dir("unit-dw-symlink");
         CHECK(!dir.path.empty());
@@ -9258,11 +9258,39 @@ bool directory_watch_unit_tests()
         if (!ec) {
             vise::luau::DirectoryWatch watch(sym_dir / "");
             CHECK(watch.poll(0.25) == nullptr);
-            CHECK(watch.unavailable());
+            const auto* linked_snapshot = watch.poll(0.25);
+            CHECK(!watch.unavailable());
+            CHECK(linked_snapshot != nullptr && linked_snapshot->contains(u8"hello.luau"));
             std::error_code rm_ec;
             std::filesystem::remove(sym_dir, rm_ec);
         }
     }
+
+#ifdef _WIN32
+    // 3a. A junction, which needs no special rights, works for scripts, modules and storage.
+    {
+        TempDir root("unit-dw-junction");
+        CHECK(!root.path.empty());
+        const auto shared = root.path / "shared";
+        const auto linked = root.path / "scripts";
+        std::error_code ec;
+        CHECK(std::filesystem::create_directories(shared / "lib", ec) && !ec);
+        std::ofstream(shared / "hello.luau") << "return true\n";
+        std::ofstream(shared / "lib" / "helper.luau") << "return 1\n";
+        const std::string command = "cmd /c mklink /J \"" + linked.string() + "\" \"" +
+                                    shared.string() + "\" >nul";
+        CHECK(std::system(command.c_str()) == 0);
+
+        vise::luau::DirectoryWatch watch(linked);
+        CHECK(watch.poll(0.25) == nullptr);
+        const auto* snapshot = watch.poll(0.25);
+        CHECK(!watch.unavailable());
+        CHECK(snapshot != nullptr && snapshot->contains(u8"hello.luau"));
+        CHECK(vise::luau::resolve_module_path(linked, "helper").has_value());
+        CHECK(vise::luau::resolve_storage_path(linked, "demo").has_value());
+        std::filesystem::remove(linked, ec);
+    }
+#endif
 
     // 3b. Package-shadowed flat names are neither read nor counted, so they do
     //     not fill a max_scripts slot.
@@ -9301,13 +9329,19 @@ bool directory_watch_unit_tests()
         CHECK(cmd_text.has_value());
         CHECK(*cmd_text == "{\"action\":\"ping\"}");
 
-        // Symlinked directories with trailing slashes must be rejected by storage & menu bridge.
+        // A linked scripts folder stores data; a linked menu bridge directory stays rejected.
         const auto sym_dir = dir.path.parent_path() / (dir.path.filename().string() + "-sym");
         std::error_code ec;
         std::filesystem::create_directory_symlink(dir.path, sym_dir, ec);
         if (!ec) {
-            CHECK(!vise::luau::resolve_storage_path(sym_dir, "demo").has_value());
-            CHECK(!vise::luau::resolve_storage_path(sym_dir / "", "demo").has_value());
+            const auto linked_data = vise::luau::resolve_storage_path(sym_dir / "", "demo");
+            CHECK(linked_data.has_value());
+            if (linked_data) {
+                vise::luau::ScriptStorage store(*linked_data);
+                CHECK(store.set("greeting", vise::luau::DataValue(std::string("hello"))));
+                CHECK(store.flush());
+                CHECK(std::filesystem::is_regular_file(dir.path / ".data" / "demo.json"));
+            }
             CHECK(!vise::luau::write_menu_bridge_json("{\"x\":1}", sym_dir / ""));
             CHECK(!vise::luau::read_menu_bridge_cmd_json(sym_dir / "").has_value());
             std::error_code rm_ec;

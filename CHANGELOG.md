@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Linked scripts folder (`plugins/luau/`, #558):** a `scripts` folder that is itself a symlink or junction now loads, including `require()` and script storage, so several runners can share one folder. Links inside the folder are still rejected.
 - **Black mid-distance models from replaced drawable dictionaries (`plugins/vise-vfs/`, #588):** mount intercept and late rebind keep the archive external texture list (`0x97C27D974803FFEC`) for `.zdr`, `.zft`, and `.zdd`. Loose `.zdd` LOD bundles such as `*_slod_children.zdd` stay textured farther from the camera.
 - **Story saves when the title jumps land in `tequila_native.dll` (`core/src/core_dll.cpp`, #580):** treats `tequila_native.dll` as a save-function owner, the same way as the other service DLLs, so the nine title jumps that land inside that DLL install the story blob (#508 follow-up).
 - **Custom Conversations in Messages (`core/`, #554, #578):** the conversation with the newest text now stands at the top of the Messages list instead of the bottom, and one custom conversation opens after another without going through one of the game's own first.

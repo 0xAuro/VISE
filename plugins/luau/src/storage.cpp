@@ -896,9 +896,7 @@ std::optional<std::filesystem::path> resolve_storage_path(
         const std::filesystem::path normalized_dir = normalize_dir_path(scripts_dir);
 
         std::error_code ec;
-        const auto root_status = std::filesystem::symlink_status(normalized_dir, ec);
-        if (ec || std::filesystem::is_symlink(root_status) ||
-            !std::filesystem::is_directory(root_status)) {
+        if (!std::filesystem::is_directory(normalized_dir, ec) || ec) {
             return std::nullopt;
         }
 

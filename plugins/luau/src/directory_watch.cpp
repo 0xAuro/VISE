@@ -189,7 +189,8 @@ DirectoryWatch::ScanOutcome DirectoryWatch::scan_directory(bool force_reload)
     last_content_reads_ = 0;
     unavailable_ = Unavailable::unreadable;
     std::error_code error;
-    if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory_, error)) || error) {
+    // The configured scripts folder may itself be a link to a shared one.
+    if (!std::filesystem::is_directory(directory_, error) || error) {
         close_change_handle();
         return ScanOutcome::failed;
     }

@@ -19496,8 +19496,8 @@ static vise_status_t watch_scripts(vise_str_view_t directory, vise_str_view_t ro
         const bool scripts_missing =
             error == std::errc::no_such_file_or_directory ||
             (!error && scripts_status.type() == std::filesystem::file_type::not_found);
-        const bool scripts_directory =
-            !error && std::filesystem::is_directory(scripts_status);
+        std::error_code follow_error;
+        const bool scripts_directory = !error && std::filesystem::is_directory(path, follow_error);
         if (!scripts_directory && !scripts_missing)
             return VISE_ERR_INVALID_ARG;
 
