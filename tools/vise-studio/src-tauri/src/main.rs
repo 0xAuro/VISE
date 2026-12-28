@@ -1,14 +1,13 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 fn attach_parent_console() {
     #[cfg(windows)]
     unsafe {
         extern "system" {
             fn AttachConsole(dw_process_id: u32) -> i32;
-            fn AllocConsole() -> i32;
         }
         const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
-        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
-            let _ = AllocConsole();
-        }
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
 }
 
