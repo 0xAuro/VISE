@@ -19,6 +19,11 @@ async fn bridge_call(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--apply-self-update") {
+        let code = vise_manager_lib::self_update::run_apply_self_update(&args);
+        std::process::exit(code);
+    }
+    vise_manager_lib::self_update::cleanup_updater_from_args(&args);
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!(
             "{} {}",
