@@ -623,6 +623,14 @@ public:
     vise_vfs::MapTypesRequestResult map_types_result = vise_vfs::MapTypesRequestResult::Requested;
     std::vector<uint64_t> slot_lookups{};
     std::vector<ReplaceCall> replace_calls{};
+    struct PreservedTextureList {
+        uint32_t str_index = 0u;
+        uint32_t stock_handle = 0u;
+        void* collection = nullptr;
+    };
+    std::unordered_map<uint32_t, void*> texture_lists{};
+    std::unordered_map<uint32_t, uint32_t> handles_by_slot{};
+    std::vector<PreservedTextureList> preserved_texture_lists{};
     uint32_t next_str_index = 5000u;
     bool fail_next_register = false;
 
@@ -733,6 +741,22 @@ public:
                                uint32_t raw_handle,
                                bool is_resource) override {
         replace_calls.push_back(ReplaceCall{str_index, raw_handle, is_resource});
+    }
+
+    uint32_t object_handle(uint32_t str_index) override {
+        const auto it = handles_by_slot.find(str_index);
+        return it == handles_by_slot.end() ? 0u : it->second;
+    }
+
+    void* stock_texture_collection(uint32_t handle) override {
+        const auto it = texture_lists.find(handle);
+        return it == texture_lists.end() ? nullptr : it->second;
+    }
+
+    void preserve_stock_texture_list(uint32_t str_index,
+                                     uint32_t stock_handle,
+                                     void* collection) override {
+        preserved_texture_lists.push_back(PreservedTextureList{str_index, stock_handle, collection});
     }
 };
 
@@ -855,6 +879,100 @@ void test_raw_meta_bind() {
     gone.ext = "zmt";
     gone.local_utf8_path = path;
     check(resource_bind_error(gone, {}) != nullptr, "a .zmt that cannot be read is not taken for a raw one");
+}
+
+void test_stock_texture_list_preserved() {
+    using namespace vise_vfs;
+    check(has_stock_texture_list(kDrawableType) &&
+              has_stock_texture_list(kFragmentType) &&
+              has_stock_texture_list(kDrawableDictionaryType),
+          "zdr, zft, and zdd carry an external texture list");
+    check(!has_stock_texture_list(kMapDataFileTypeId) &&
+              !has_stock_texture_list(8u) &&
+              !has_stock_texture_list(kInvalidFileTypeId),
+          "maps and other types do not");
+
+    int collection_token = 0;
+    struct Case {
+        const char* ext;
+        uint32_t type;
+        bool late;
+    };
+    const Case cases[] = {
+        {"zdd", kDrawableDictionaryType, false},
+        {"zft", kFragmentType, false},
+        {"zdr", kDrawableType, false},
+        {"zdd", kDrawableDictionaryType, true},
+        {"zft", kFragmentType, true},
+        {"zdr", kDrawableType, true},
+        {"ztd", 8u, false},
+    };
+    for (const Case& item : cases) {
+        ++collection_token;
+        StreamIndex index;
+        MockStreamBackend backend;
+        const std::string path = std::string("F:/mods/stream/lod.") + item.ext;
+        check(index.add_entry(path, "lod", item.ext), "index texture-list asset");
+        constexpr uint16_t raw = 77u;
+        constexpr uint32_t stock = 0x0004002Au;
+        const StreamAssetMeta meta{item.type, 0x11u, 0x22ULL, true, 0x2Fu};
+        backend.raw_files[path] = {raw, meta};
+        backend.rpf_assets[stock] = meta;
+        backend.rpf_assets[raw] = meta;
+        void* const collection = reinterpret_cast<void*>(static_cast<uintptr_t>(collection_token));
+        backend.texture_lists[stock] = collection;
+        StreamRouter router(&index, &backend);
+        check(router.bind_pending() == 1u, "texture-list asset binds");
+        if (item.late) {
+            backend.existing_slots[MockStreamBackend::slot_key(item.type, 0x11u)] = {true, 9u, 640u, false};
+            backend.handles_by_slot[640u] = stock;
+            const auto sync = router.sync_pending();
+            check(sync.late_replacements == 1u && backend.replace_calls.size() == 1u &&
+                      backend.replace_calls.front().raw_handle == raw,
+                  "late rebind still swaps the object handle");
+            check(backend.preserved_texture_lists.size() == 1u &&
+                      backend.preserved_texture_lists.front().str_index == 640u &&
+                      backend.preserved_texture_lists.front().stock_handle == stock &&
+                      backend.preserved_texture_lists.front().collection == collection,
+                  "late rebind keeps the stock external texture list");
+        } else if (has_stock_texture_list(item.type)) {
+            uint32_t slot = kInvalidStrIndex;
+            check(router.on_register_streaming_file(stock, slot) &&
+                      backend.registered_handles.back() == raw && slot == 5000u,
+                  "mount intercept swaps the packfile handle");
+            check(backend.preserved_texture_lists.size() == 1u &&
+                      backend.preserved_texture_lists.front().str_index == slot &&
+                      backend.preserved_texture_lists.front().stock_handle == stock &&
+                      backend.preserved_texture_lists.front().collection == collection,
+                  "mount intercept keeps the stock external texture list");
+        } else {
+            uint32_t slot = kInvalidStrIndex;
+            check(router.on_register_streaming_file(stock, slot) &&
+                      backend.registered_handles.back() == raw,
+                  "texture dictionary still intercepts");
+            check(backend.preserved_texture_lists.empty(),
+                  "types without an external texture list leave it alone");
+        }
+    }
+
+    // A drawable whose archive entry has no list must not invent one.
+    {
+        StreamIndex index;
+        MockStreamBackend backend;
+        constexpr auto path = "F:/mods/stream/plain.zdr";
+        constexpr uint32_t stock = 0x00050001u;
+        check(index.add_entry(path, "plain", "zdr"), "index plain drawable");
+        const StreamAssetMeta meta{kDrawableType, 1u, 2u, true, 0x2Fu};
+        backend.raw_files[path] = {12u, meta};
+        backend.rpf_assets[stock] = meta;
+        backend.rpf_assets[12u] = meta;
+        StreamRouter router(&index, &backend);
+        uint32_t slot = kInvalidStrIndex;
+        check(router.bind_pending() == 1u && router.on_register_streaming_file(stock, slot) &&
+                  backend.registered_handles.back() == 12u &&
+                  backend.preserved_texture_lists.empty(),
+              "missing archive texture list is not fabricated");
+    }
 }
 
 void test_stream_router_scenarios() {
@@ -4658,6 +4776,7 @@ int main() {
     test_stream_index_scan_and_lookup();
     test_unreadable_resource_bind();
     test_raw_meta_bind();
+    test_stock_texture_list_preserved();
     test_stream_router_scenarios();
     test_numbered_stream_overrides();
     test_missing_entry_number();

@@ -35,7 +35,16 @@ inline constexpr uint32_t kInvalidFileTypeId    = 0xFFu;
 inline constexpr uint32_t kInvalidLocalSlot     = 0x3FFFFFu;
 inline constexpr uint32_t kInvalidStrIndex      = 0xFFFFFFFFu;
 inline constexpr uint32_t kGameInvalidStrIndex  = 0x0FFFFFFFu;
-inline constexpr uint32_t kDrawableType           = 0x02u;
+inline constexpr uint32_t kDrawableType           = 0x02u; // .zdr
+inline constexpr uint32_t kFragmentType           = 0x03u; // .zft
+inline constexpr uint32_t kDrawableDictionaryType = 0x04u; // .zdd
+
+// Archive TOC column 0x97C27D974803FFEC: external textures the game keeps ready
+// for these drawable-like resources. A loose file has no such list.
+[[nodiscard]] inline constexpr bool has_stock_texture_list(uint32_t type_id) noexcept {
+    return type_id == kDrawableType || type_id == kFragmentType ||
+           type_id == kDrawableDictionaryType;
+}
 inline constexpr uint32_t kStaticBoundsFileTypeId = 0x06u;
 inline constexpr uint32_t kMapDataFileTypeId    = 0x49u;
 inline constexpr uint32_t kMapTypesFileTypeId   = 0x4Au;
@@ -1553,6 +1562,19 @@ public:
     virtual void replace_object_handle(uint32_t str_index,
                                        uint32_t raw_handle,
                                        bool is_resource) = 0;
+
+    // Packfile handle currently bound to a streaming slot. 0 when unknown.
+    // Read before ReplaceLate overwrites it.
+    virtual uint32_t object_handle(uint32_t /*str_index*/) { return 0u; }
+
+    // Archive external-texture collection for `handle` (TOC 0x97C27D974803FFEC).
+    // Null when the asset has no list.
+    virtual void* stock_texture_collection(uint32_t /*handle*/) { return nullptr; }
+
+    // Keep that list attached to the streaming slot after a loose-file swap.
+    virtual void preserve_stock_texture_list(uint32_t /*str_index*/,
+                                             uint32_t /*stock_handle*/,
+                                             void* /*collection*/) {}
 };
 
 // Portable Layer 2 router executing the exact boot-interception, add-on registration,
@@ -1674,6 +1696,8 @@ public:
         bool intercepted = false;
         std::size_t matched_entry_idx = 0u;
         uint64_t matched_gen = 0u;
+        uint32_t matched_type_id = kInvalidFileTypeId;
+        void* stock_collection = nullptr;
         std::string matched_path;
 
         if (index_ != nullptr && index_->enabled()) {
@@ -1697,7 +1721,11 @@ public:
                             (backend_->query_collection_asset(raw_idx, loose) &&
                              matches_map_override(meta, loose))) {
                             effective_handle = raw_idx;
+                            matched_type_id = meta.file_type_id;
                             intercepted = true;
+                            if (has_stock_texture_list(matched_type_id)) {
+                                stock_collection = backend_->stock_texture_collection(handle);
+                            }
                         } else {
                             emit_log(StreamEventKind::SyncError, matched_path.c_str(),
                                      "map override requires matching stock hash64 and RSC8 version");
@@ -1710,6 +1738,9 @@ public:
         const bool ok = backend_->call_register_streaming_file(effective_handle, out_str_index);
         if (intercepted && index_ != nullptr) {
             if (ok && valid_stream_index(out_str_index)) {
+                if (has_stock_texture_list(matched_type_id) && stock_collection != nullptr) {
+                    backend_->preserve_stock_texture_list(out_str_index, handle, stock_collection);
+                }
                 index_->mark_entry_state_if_generation(
                     matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount, out_str_index);
                 index_->record_mount_intercept();
@@ -1811,10 +1842,21 @@ public:
                 emit_log(StreamEventKind::BindFailed, entry.local_utf8_path.c_str(),
                          unreadable_resource_error(entry.local_utf8_path));
             } else if (plan.action == StreamSyncAction::ReplaceLate) {
+                void* stock_collection = nullptr;
+                uint32_t stock_handle = 0u;
+                if (has_stock_texture_list(entry.file_type_id)) {
+                    stock_handle = backend_->object_handle(plan.str_index);
+                    if ((stock_handle >> 16u) != 0u) {
+                        stock_collection = backend_->stock_texture_collection(stock_handle);
+                    }
+                }
                 backend_->replace_object_handle(
                     plan.str_index,
                     static_cast<uint32_t>(entry.raw_entry_idx),
                     entry.is_resource);
+                if (stock_collection != nullptr) {
+                    backend_->preserve_stock_texture_list(plan.str_index, stock_handle, stock_collection);
+                }
                 index_->mark_entry_state_if_generation(
                     gen, i, StreamEntryState::ReplacedLate, plan.str_index);
                 index_->record_late_replacement();

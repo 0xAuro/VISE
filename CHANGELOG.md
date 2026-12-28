@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Antivirus Help in VISE Manager (`tools/vise-manager/`, #579):** when Windows Defender or another antivirus blocks a VISE or Manager update that matches the release checksum, the Manager shows which locations to exclude, opens the Windows Security exclusions page and offers to try again. It never adds an exclusion itself.
 
+### Fixed
+
+- **Black mid-distance models from replaced drawable dictionaries (`plugins/vise-vfs/`, #588):** mount intercept and late rebind keep the archive external texture list (`0x97C27D974803FFEC`) for `.zdr`, `.zft`, and `.zdd`. Loose `.zdd` LOD bundles such as `*_slod_children.zdd` stay textured farther from the camera.
+
 ## [1.2.0] - 2026-12-28
 
 [Full release notes](docs/releases/v1.2.0.md)

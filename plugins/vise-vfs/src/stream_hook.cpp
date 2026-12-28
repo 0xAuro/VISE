@@ -213,7 +213,7 @@ Fn addr_to_fn(uintptr_t addr) noexcept {
     return fn;
 }
 
-// Preserve packfile external texture dependency metadata for loose .zdr drawable
+// Preserve packfile external texture dependency metadata for loose .zdr / .zft / .zdd
 // overrides (1.0.2.1): RawStreamer returns -1 for collection virtual +0x1D8 (type 9),
 // so RegisterStreamingFile skips marking dependency bits and later dependency lookup
 // at 0x0528F310 reads the RawStreamer handle instead of the stock RPF handle.
@@ -244,6 +244,31 @@ void dependency_get_handle_detour(uint32_t* out, uint32_t slot) noexcept {
     if (static_cast<uint32_t>(saved >> 32u) == slot && (static_cast<uint32_t>(saved) >> 16u) != 0u) {
         *out = static_cast<uint32_t>(saved);
     }
+}
+
+bool seh_read_object_handle(uint32_t str_index, uint32_t* out_handle) noexcept {
+    if (out_handle == nullptr) {
+        return false;
+    }
+    *out_handle = 0u;
+    auto original = addr_to_fn<GetHandleFn>(
+        reinterpret_cast<uintptr_t>(g_original_get_handle.load(std::memory_order_acquire)));
+    if (original == nullptr) {
+        return false;
+    }
+#if defined(_MSC_VER)
+    __try {
+#endif
+        uint32_t handle = 0u;
+        original(&handle, str_index);
+        *out_handle = handle;
+        return (handle >> 16u) != 0u;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out_handle = 0u;
+        return false;
+    }
+#endif
 }
 
 void seh_register_stock_dependencies(uintptr_t game_base,
@@ -955,6 +980,11 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                             effective_handle = matched_raw_idx;
                             matched_type_id = meta.file_type_id;
                             intercepted = true;
+                            if (stock_collection == nullptr && has_stock_texture_list(matched_type_id)) {
+                                StreamAssetMeta unused{};
+                                (void)seh_query_collection_asset(fn_get_collection, game_base, handle, &unused, false,
+                                                                 &stock_collection);
+                            }
                             index->mark_entry_state_if_generation(
                                 matched_gen, matched_entry_idx, StreamEntryState::InterceptedAtMount);
                         } else {
@@ -992,7 +1022,7 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
                                 matched_path.c_str(), "mount override returned an invalid streaming index");
                 return result;
             }
-            if (matched_type_id == kDrawableType && stock_collection != nullptr &&
+            if (has_stock_texture_list(matched_type_id) && stock_collection != nullptr &&
                 matched_raw_idx < g_stock_handles.size()) {
                 const uint64_t saved = (uint64_t{assigned_str_idx} << 32u) | uint64_t{handle};
                 g_stock_handles[matched_raw_idx].store(saved, std::memory_order_release);
@@ -1348,11 +1378,26 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
                 emit_stream_log(active_log_fn, active_log_user, StreamEventKind::BindFailed,
                                 entry.local_utf8_path.c_str(), unreadable_resource_error(entry.local_utf8_path));
             } else if (plan.action == StreamSyncAction::ReplaceLate) {
+                void* stock_collection = nullptr;
+                uint32_t stock_handle = 0u;
+                if (has_stock_texture_list(entry.file_type_id) &&
+                    entry.raw_entry_idx < g_stock_handles.size() &&
+                    seh_read_object_handle(plan.str_index, &stock_handle)) {
+                    StreamAssetMeta unused{};
+                    (void)seh_query_collection_asset(g_stream_hook.fn_get_collection, g_stream_hook.game_base,
+                                                     stock_handle, &unused, false, &stock_collection);
+                }
                 if (seh_replace_object_handle(g_stream_hook.fn_set_object_handle,
                                               g_stream_hook.fn_set_resource_flag,
                                               plan.str_index,
                                               static_cast<uint32_t>(entry.raw_entry_idx),
                                               entry.is_resource ? 1u : 0u)) {
+                    if (stock_collection != nullptr && entry.raw_entry_idx < g_stock_handles.size()) {
+                        const uint64_t saved = (uint64_t{plan.str_index} << 32u) | uint64_t{stock_handle};
+                        g_stock_handles[entry.raw_entry_idx].store(saved, std::memory_order_release);
+                        seh_register_stock_dependencies(g_stream_hook.game_base, plan.str_index, stock_handle,
+                                                        stock_collection);
+                    }
                     index->mark_entry_state_if_generation(
                         gen, i, StreamEntryState::ReplacedLate, plan.str_index);
                     index->record_late_replacement();
