@@ -25517,12 +25517,11 @@ void game_ui_settings_install_row_rule(void* widget, uint32_t kind) noexcept
         // Every measured settings vtable is sp_vtable_len (12). Action rows are not longer
         // than that in the builds we have, so do not read past the known slots.
         constexpr std::size_t len = sp_vtable_len;
+        static_assert(sp_vtable_visibility < len);
         std::memcpy(g_sp_rule_vtables[kind], source, len * sizeof(void*));
-        if (sp_vtable_visibility < len) {
-            g_sp_rule_orig[kind] = reinterpret_cast<bool (*)(void*)>(source[sp_vtable_visibility]);
-            g_sp_rule_vtables[kind][sp_vtable_visibility] =
-                reinterpret_cast<void*>(sp_rule_hooks[kind]);
-        }
+        g_sp_rule_orig[kind] = reinterpret_cast<bool (*)(void*)>(source[sp_vtable_visibility]);
+        g_sp_rule_vtables[kind][sp_vtable_visibility] =
+            reinterpret_cast<void*>(sp_rule_hooks[kind]);
         g_sp_rule_sources[kind] = source;
     }
     *static_cast<void***>(widget) = g_sp_rule_vtables[kind];
