@@ -2,7 +2,7 @@
 """Offline compatibility and packaging regression checks.
 
 Verifies the ViceHook export ordinal map, the bundled Kerosene manifest,
-the absence of live Kerosene downloads in Install-VISE.cmd, clip-dictionary
+the absence of live Kerosene downloads in Install-VISE.cmd and Install-VISE.ps1, clip-dictionary
 round-trips, and the runner bundle's Kerosene sanitizer. Stdlib only.
 
     py -3 -I scripts/test-compat-matrix.py
@@ -578,8 +578,11 @@ class KeroseneManifestTests(unittest.TestCase):
 
 class InstallerOfflineTests(unittest.TestCase):
     def test_install_cmd_has_no_live_downloads(self):
-        text = (REPO_ROOT / "scripts" / "Install-VISE.cmd").read_text(encoding="utf-8")
-        self.assertEqual(live_download_hits(text), [])
+        parts = [
+            (REPO_ROOT / "scripts" / name).read_text(encoding="utf-8-sig")
+            for name in ("Install-VISE.cmd", "Install-VISE.ps1")
+        ]
+        self.assertEqual(live_download_hits("\n".join(parts)), [])
 
     def test_detector_catches_each_live_call(self):
         samples = (

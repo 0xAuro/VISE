@@ -4,7 +4,7 @@ Packages a self-contained Windows x64 VISE drop-in runner bundle ZIP.
 
 .DESCRIPTION
 Builds <OutDir>\VISE-Runner-Bundle-<Version>-windows-x64.zip containing the
-1-click Windows installer (Install-VISE.cmd), xinput1_4.dll proxy adapter,
+1-click Windows installer (Install-VISE.cmd + Install-VISE.ps1), xinput1_4.dll proxy adapter,
 vise_core.dll, ViceHook.dll compatibility bridge, build profile and native map
 catalog, built-in plugins (vise-menu.asi, vise-vfs.asi, vise-mnk.asi,
 vise-textures.asi, vise-luau.asi, hello.asi), starter scripts & shared libraries, default
@@ -583,6 +583,12 @@ if (-not $Kelvaroq) {
     $items.Add([PSCustomObject]@{
         RelPath    = 'Install-VISE.cmd'
         SourcePath = Join-Path $RepoRoot 'scripts/Install-VISE.cmd'
+        Bytes      = $null
+        IsPeX64    = $false
+    })
+    $items.Add([PSCustomObject]@{
+        RelPath    = 'Install-VISE.ps1'
+        SourcePath = Join-Path $RepoRoot 'scripts/Install-VISE.ps1'
         Bytes      = $null
         IsPeX64    = $false
     })

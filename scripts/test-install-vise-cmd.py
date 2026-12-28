@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 INSTALLER = Path(__file__).resolve().parent / "Install-VISE.cmd"
+INSTALLER_PS1 = INSTALLER.with_name("Install-VISE.ps1")
 MANAGE = INSTALLER.with_name("vise-manage.py")
 
 _spec = importlib.util.spec_from_file_location("test_vise_manage", MANAGE.with_name("test-vise-manage.py"))
@@ -57,6 +58,7 @@ class InstallViseCmdTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(text.encode())
         shutil.copy(INSTALLER, self.bundle / INSTALLER.name)
+        shutil.copy(INSTALLER_PS1, self.bundle / INSTALLER_PS1.name)
 
     def run_installer(self, verb: str, expected: int = 0, *options: str) -> str:
         res = subprocess.run(
@@ -753,6 +755,7 @@ class InstallViseCmdTests(unittest.TestCase):
                 for rel, text in bundle_files.items():
                     self.write(rel, text)
                 shutil.copy(INSTALLER, runner / INSTALLER.name)
+                shutil.copy(INSTALLER_PS1, runner / INSTALLER_PS1.name)
 
                 personal = (
                     "plugins/local.asi",
