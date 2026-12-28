@@ -21,7 +21,7 @@ export function mount(ctx) {
     pan = { x: 0, y: 0 },
     fitting = true,
     drag = null,
-    gridMode = false,
+    gridMode = true,
     pngPath = null,
     thumbObserver = null,
     resizeObserver = null,
@@ -100,15 +100,19 @@ export function mount(ctx) {
       draw();
     }),
     exportBtn = button("Export PNG", () => ctx.run(exportPng), "accent"),
-    encodeBtn = button("Encode .dgtex", () => {
+    encodeBtn = button("Replace with PNG", () => {
       encodeDrawer.hidden = !encodeDrawer.hidden;
     });
   toolbar.append(mipLabel, channels, fitBtn, actualBtn, exportBtn, encodeBtn);
+  encodeBtn.disabled = !isPool;
+  encodeBtn.title = isPool
+    ? "Stage a PNG replacement for this texture"
+    : "Choose a game pool texture to replace";
   const encodeDrawer = el("div", "encode-drawer");
   encodeDrawer.hidden = true;
   const fields = el("div", "encode-fields");
   const png = button(
-    "Choose PNG…",
+    "Choose PNG...",
     () =>
       ctx.run(async () => {
         const path = await ctx.invoke("pick_file", {
@@ -129,10 +133,13 @@ export function mount(ctx) {
     o.value = f;
     encodeFormat.append(o);
   });
+  encodeFormat.value = "BC7";
   const pool = el("input");
   pool.value = isPool ? ctx.asset.path : "";
   pool.placeholder = "Target texture pool";
+  pool.readOnly = true;
   const key = el("input");
+  key.readOnly = true;
   key.placeholder = "0x0000000000000000";
   [
     ["Source PNG", png],
@@ -147,7 +154,7 @@ export function mount(ctx) {
   const encodeError = notice("", true),
     encodeActions = el("div", "encode-actions");
   const saveEncode = button(
-    "Encode & Save",
+    "Stage Replacement",
     () =>
       ctx.run(async () => {
         if (
@@ -162,16 +169,16 @@ export function mount(ctx) {
         saveEncode.disabled = true;
         encodeError.textContent = "";
         try {
-          const result = await ctx.invoke("encode_dgtex_file", {
+          const result = await ctx.invoke("studio_stage_texture_replace", {
             pngPath,
             format: encodeFormat.value,
-            pool: pool.value.trim(),
+            poolPath: pool.value.trim(),
             keyHex: key.value.trim(),
-            outPath: null,
           });
           if (!life.alive) return;
-          ctx.log(result.saved ? `Encoded ${result.path}` : "Encode canceled");
-          if (result.saved) encodeDrawer.hidden = true;
+          await ctx.refreshStaged();
+          ctx.toast("Staged: " + key.value.trim());
+          encodeDrawer.hidden = true;
         } catch (e) {
           if (life.alive) encodeError.textContent = String(e.message || e);
         } finally {
@@ -442,6 +449,7 @@ export function mount(ctx) {
         },
         "texture-entry",
       );
+      row.title = `${entry.keyHex} | ${entry.width} x ${entry.height} | ${entry.formatName} | ${entry.mipCount} mips`;
       row.dataset.index = String(entry.index);
       row.classList.toggle("selected", entry.index === selected?.index);
       if (gridMode) {

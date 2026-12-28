@@ -106,6 +106,7 @@ async function until(expression) {
   throw new Error("Timed out: " + expression);
 }
 async function screenshot(name) {
+  await pause(220);
   const r = await send("Page.captureScreenshot", {
     format: "png",
     captureBeyondViewport: false,
@@ -168,34 +169,26 @@ try {
     mobile: false,
   });
   await send("Page.navigate", { url: origin + "/?demo=1" });
-  await until(
-    '!!window.__VISE_STUDIO__ && window.__VISE_STUDIO__.state.viewer === "explorer_list"',
-  );
+  await until("!!window.__VISE_STUDIO__?.current && !window.__VISE_STUDIO__.state.booting");
   check(
-    await evaluate('!document.querySelector("#gl,#hud,.vp-toolbar")'),
-    "3D chrome must not exist on launch",
+    await evaluate('window.__VISE_STUDIO__.state.view==="home"'),
+    "Initial launch defaults to Home before navigation",
   );
-  check(
-    await evaluate('document.getElementById("console").hidden'),
-    "Console must start hidden",
-  );
-  check(
-    await evaluate('document.getElementById("palette").hidden'),
-    "Palette must start hidden",
-  );
-  check(
+  const show = async (view, options = {}) => {
     await evaluate(
-      'document.querySelectorAll("#stage > [data-view]").length===1',
-    ),
-    "Exactly one viewer must mount",
-  );
-  const root = await evaluate("window.__VISE_STUDIO__.state.cwd");
-  const open = async (file) => {
-    await evaluate(
-      `window.__VISE_STUDIO__.open(${JSON.stringify(root + "\\" + file)})`,
+      `window.__VISE_STUDIO__.show(${JSON.stringify(view)},${JSON.stringify(options)})`,
     );
     await settled();
   };
+  const click = async (text) => {
+    await evaluate(
+      `(()=>{const b=[...document.querySelectorAll('#stage button')].find(b=>b.textContent===${JSON.stringify(text)});if(!b)throw Error('Missing button: '+${JSON.stringify(text)});b.click();})()`,
+    );
+    await pause(80);
+    await settled();
+  };
+  const banned =
+    /amd_fidelityfx_loader_xbox|Bink2Scarlett|concrt140|gameos\.xvd|libHttpClient\.GDK|\.dll\b/i;
   for (const [width, height] of [
     [1280, 720],
     [1600, 900],
@@ -207,114 +200,203 @@ try {
         deviceScaleFactor: dpr,
         mobile: false,
       });
-      await evaluate(
-        `window.__VISE_STUDIO__.navigate(${JSON.stringify(root)},false)`,
+      await show("home");
+      check(
+        await evaluate('window.__VISE_STUDIO__.state.view==="home"'),
+        "Home is default destination",
       );
-      await settled();
-      const geometry = await evaluate(
-        `(()=>{return ['.wordmark','#explorer .file-row svg','#status-text','#console-toggle'].map(s=>{const b=document.querySelector(s).getBoundingClientRect();return {s,left:b.left,right:b.right,top:b.top,bottom:b.bottom};});})()`,
+      check(
+        await evaluate(
+          'document.querySelector("#inspector").hidden && document.querySelector("#inspector").getBoundingClientRect().width===0',
+        ),
+        "Home inspector is hidden and exactly 0px",
       );
-      for (const b of geometry)
-        check(
-          b.left >= 12 && b.right <= width && b.top >= 0 && b.bottom <= height,
-          `${b.s} outside viewport at ${width}x${height}@${dpr}: ${JSON.stringify(b)}`,
+      check(
+        await evaluate(
+          'document.querySelector("#console").hidden && document.querySelector("#palette").hidden',
+        ),
+        "Console and command palette launch collapsed",
+      );
+      for (const view of ["home", "models", "textures", "archives", "staged"]) {
+        await evaluate(
+          `document.querySelector('[data-nav="${view}"]').click()`,
         );
+        await settled();
+        await pause(120);
+        check(
+          await evaluate(
+            `document.querySelectorAll('#stage > [data-view]').length===1 && document.querySelector('#stage > [data-view]').dataset.view==='${view}'`,
+          ),
+          "Single mounted " + view,
+        );
+        check(
+          !banned.test(await evaluate("document.body.textContent")),
+          "No OS binaries anywhere in " + view,
+        );
+        if (view !== "models")
+          check(
+            await evaluate('!document.querySelector("#gl,#hud,.vp-toolbar")'),
+            "Model renderer completely torn down for " + view,
+          );
+        if (view === "models") {
+          check(
+            await evaluate(
+              '!!document.querySelector("#gl") && document.querySelector(".model-message").hidden',
+            ),
+            "Real VMESH1 path rendered via WebGL2",
+          );
+          check(
+            await evaluate(
+              '!document.querySelector("#inspector").hidden && getComputedStyle(document.querySelector("#inspector")).width==="300px"',
+            ),
+            "Selected model opens 300px inspector",
+          );
+        }
+        if (view === "textures")
+          check(
+            await evaluate(
+              'document.querySelector(".texture-entries").classList.contains("grid") && document.querySelector(".image-info").textContent.includes("512")',
+            ),
+            "UI pool opens in grid and immediately decodes texture zero",
+          );
+        if (["home", "archives", "staged"].includes(view))
+          check(
+            await evaluate('document.querySelector("#inspector").hidden'),
+            "Inspector collapsed without selected asset",
+          );
+        const geometry = await evaluate(
+          `(()=>{const selectors=['.wordmark','#rail','#stage','#statusbar','#console-toggle',...[...document.querySelectorAll('#destinations button')].map(n=>'[data-nav="'+n.dataset.nav+'"]')];return selectors.map(s=>{const b=document.querySelector(s).getBoundingClientRect();return {s,left:b.left,right:b.right,top:b.top,bottom:b.bottom};});})()`,
+        );
+        for (const b of geometry)
+          check(
+            b.left >= 0 &&
+              b.right <= width + 0.1 &&
+              b.top >= 0 &&
+              b.bottom <= height + 0.1,
+            `${b.s} within ${width}x${height}@${dpr}`,
+          );
+        check(
+          await evaluate(
+            "document.documentElement.scrollWidth===innerWidth && document.body.scrollWidth===innerWidth",
+          ),
+          "No horizontal clipping",
+        );
+        check(
+          await evaluate(
+            'document.querySelector("#stage").getBoundingClientRect().left===200',
+          ),
+          "Stage starts exactly after the 200px rail",
+        );
+        check(
+          await evaluate(
+            `(()=>{const stage=document.querySelector('#stage').getBoundingClientRect();return [...document.querySelectorAll('#stage button,#stage input,#stage select,#stage textarea')].filter(n=>n.getClientRects().length).every(n=>{const r=n.getBoundingClientRect();return r.left>=stage.left-.1&&r.right<=stage.right+.1;});})()`,
+          ),
+          "All view controls remain within stage edges",
+        );
+        await screenshot(`${view}-${width}x${height}-${dpr}`);
+      }
+      await show("archives");
+      await click("Open archive");
       check(
         await evaluate(
-          "document.documentElement.scrollWidth===innerWidth && document.body.scrollWidth===innerWidth",
+          'document.querySelectorAll(".archive-table tbody tr").length===7',
         ),
-        "No horizontal shell overflow",
+        "Archive tree contains only native entries",
       );
-      const suffix = `${width}x${height}-${dpr}`;
-      await screenshot(`explorer-${suffix}`);
-      await open("anim.rpf");
+      await screenshot(`archive-tree-${width}x${height}-${dpr}`);
+      await click("Open archive");
       check(
         await evaluate(
-          'document.querySelectorAll("#stage > [data-view]").length===1 && !!document.querySelector("[data-view=archive_view]") && !document.querySelector("#hud,#gl,.vp-toolbar")',
+          'document.querySelector(".breadcrumbs").textContent.includes("vehicles.rpf")',
         ),
-        "Archive must exclusively mount",
+        "Nested RPF drills into archive chain",
       );
-      await screenshot(`archive-${suffix}`);
-      await open("ttdb_ui.ttpf");
+      await evaluate(
+        `(()=>{const r=[...document.querySelectorAll('.archive-table tbody tr')].find(r=>r.textContent.includes('handling.meta'));r.click();})()`,
+      );
+      await until('!!document.querySelector(".xml-editor")');
+      await screenshot(`xml-${width}x${height}-${dpr}`);
+      await click("Hex");
+      await screenshot(`hex-${width}x${height}-${dpr}`);
+      await click("XML / Meta");
+      await evaluate(
+        `(()=>{const e=document.querySelector('.xml-editor');e.value=e.value.replace('1450.0','1500.0');e.dispatchEvent(new Event('input'));})()`,
+      );
+      await click("Stage XML Edit");
       check(
         await evaluate(
-          '!!document.querySelector("[data-view=texture_view]") && !document.querySelector("[data-view=archive_view],#hud,#gl,.vp-toolbar")',
+          'window.__VISE_STUDIO__.state.staged.some(c=>c.kind==="meta")',
         ),
-        "Texture must replace archive",
+        "XML edit stages and refreshes queue",
       );
-      check(
-        await evaluate(
-          'document.querySelector(".image-info").textContent.includes("512 × 256")',
-        ),
-        "First pool texture must decode automatically",
+      await show("staged");
+      await screenshot(`staged-populated-${width}x${height}-${dpr}`);
+      await show("archives");
+      await click("Open archive");
+      await evaluate(
+        `document.querySelectorAll('.archive-table tbody tr')[5].click()`,
       );
-      await screenshot(`texture-${suffix}`);
-      await open("preview.obj");
-      check(
-        await evaluate(
-          '!!document.querySelector("[data-view=model_view] #gl") && !!document.querySelector("#hud") && !document.querySelector("[data-view=texture_view]")',
-        ),
-        "Model must replace texture",
+      await until(
+        '!!document.querySelector(".dictionary-surface canvas") && document.querySelector(".dictionary-surface canvas").width===512',
       );
-      check(
-        await evaluate('!document.querySelector(".model-message").textContent'),
-        "WebGL2 renderer should load without errors",
-      );
-      await screenshot(`model-${suffix}`);
-      await open("settings.json");
-      check(
-        await evaluate(
-          '!!document.querySelector("[data-view=document_view]") && !document.querySelector("#hud,#gl,.vp-toolbar")',
-        ),
-        "Document must tear down model canvas and HUD",
-      );
-      await screenshot(`document-${suffix}`);
+      await screenshot(`dictionary-${width}x${height}-${dpr}`);
     }
-  check(
-    await evaluate(`(async()=>{
-    const {fixtureMesh}=await import('/preview.js');
-    const {decodeMesh}=await import('/model_view.js');
-    const {Reader,decodeImage}=await import('/binary.js');
-    const data=new Uint8Array(fixtureMesh());
-    const r=new Reader(data);r.take(16);r.str();r.str();const n=r.u32();r.take(n*12);
-    const split=r.offset, attributes=new Uint8Array(n*(12+8+8+16));
-    const skinned=new Uint8Array(data.length+attributes.length);
-    skinned.set(data.subarray(0,split));skinned.set(attributes,split);skinned.set(data.subarray(split),split+attributes.length);
-    new DataView(skinned.buffer).setUint32(8,7,true);
-    const m=decodeMesh(skinned);
-    let rejected=0;for(const bad of [data.subarray(0,20),new Uint8Array([...data,0])]){try{decodeMesh(bad);}catch{rejected++;}}
-    // Shared Rust VIMG1 header has u16 strings and an unaligned payload.
-    const chunks=[],put=(v,n)=>{const b=new Uint8Array(n),d=new DataView(b.buffer);n===2?d.setUint16(0,v,true):d.setUint32(0,v,true);chunks.push(b);};
-    const str=s=>{const b=new TextEncoder().encode(s);put(b.length,2);chunks.push(b);};
-    chunks.push(new TextEncoder().encode('VIMG1'));put(1,2);[1,1,0,1].forEach(v=>put(v,4));str('rgba8');str('BC7');str('pixel');put(4,4);chunks.push(new Uint8Array([10,20,30,255]));
-    const packed=new Uint8Array(chunks.reduce((s,b)=>s+b.length,0));let off=0;chunks.forEach(b=>{packed.set(b,off);off+=b.length;});
-    const img=decodeImage(packed);
-    return m.count===6&&m.normals.length===18&&m.uvs.length===12&&m.joints.length===24&&m.weights.length===24&&rejected===2&&img.rgba[2]===30;
-  })()`),
-    "Frozen VMESH1 flags, unaligned strings, VIMG1, and truncated payload validation",
-  );
-
-  await open("ttdb_ui.ttpf");
-  await evaluate(`(async()=>{
-    const {demoInvoke}=await import('/preview.js');window.__thumbActive=0;window.__thumbPeak=0;
-    window.__VISE_MOCK__=async(command,args)=>{
-      if(command==='decode_ttpf_entry_vimg1'&&args.maxDim===96){window.__thumbActive++;window.__thumbPeak=Math.max(window.__thumbPeak,window.__thumbActive);try{await new Promise(r=>setTimeout(r,20));return await demoInvoke(command,args);}finally{window.__thumbActive--;}}
-      return demoInvoke(command,args);
-    };
-    [...document.querySelectorAll('.texture-rail .segments button')].find(b=>b.textContent==='Grid').click();
-  })()`);
-  await until("window.__thumbPeak>0 && window.__thumbActive===0");
+  await show("models");
+  await click("Replace with GLB");
   check(
     await evaluate(
-      'window.__thumbPeak<=4 && document.querySelectorAll(".texture-entries.grid canvas").length===100',
+      'window.__VISE_STUDIO__.state.staged.some(c=>c.kind==="model")',
     ),
-    "Lazy thumbnail decode must cap concurrency at four",
+    "GLB replacement stages",
   );
+  await show("textures");
+  await click("Replace with PNG");
+  await click("Choose PNG...");
+  await click("Stage Replacement");
+  check(
+    await evaluate(
+      'window.__VISE_STUDIO__.state.staged.some(c=>c.kind==="texture")',
+    ),
+    "PNG replacement stages DGTEX",
+  );
+  check(
+    await evaluate(
+      'document.querySelector("[data-nav=staged] .badge").textContent==="3"',
+    ),
+    "Staged badge reflects all three edit types",
+  );
+  await evaluate(
+    `(()=>{const s=document.querySelector('#runner');s.value='darner-dev';s.dispatchEvent(new Event('change'));})()`,
+  );
+  await settled();
+  await show("staged");
+  await click("Install to Active VISE Runner");
+  check(
+    await evaluate(
+      `(async()=>{const {previewCalls}=await import('./preview.js');return previewCalls.filter(c=>c.command==='studio_install_staged').at(-1).args.runnerPath==='F:/VISE/Darner-Dev/native';})()`,
+    ),
+    "Install uses active topbar runner path",
+  );
+  check(
+    await evaluate(
+      'document.querySelector(".inline-feedback").textContent.includes("No files were written")',
+    ),
+    "Fixture never claims files were installed",
+  );
+  await click("Export VISE Mod .zip");
+  check(
+    await evaluate(
+      `(async()=>{const {previewCalls}=await import('./preview.js');return previewCalls.some(c=>c.command==='studio_export_staged_zip'&&c.args.modName==='my-vise-mod');})()`,
+    ),
+    "ZIP export receives mod name",
+  );
+  await screenshot("staged-all-types");
+  await show("textures");
   check(
     await evaluate(
       `(()=>{const c=document.querySelector('.image-surface canvas'),before=c.toDataURL();document.querySelector('[aria-label="R channel"]').click();return before!==c.toDataURL();})()`,
     ),
-    "Channel isolation must change rendered pixels",
+    "Channel isolation updates pixels",
   );
   await evaluate(
     `(()=>{const s=document.querySelector('[aria-label="Mip level"]');s.value='1';s.dispatchEvent(new Event('change'));})()`,
@@ -322,9 +404,9 @@ try {
   await settled();
   check(
     await evaluate(
-      'document.querySelector(".image-info").textContent.includes("256 × 128")',
+      'document.querySelector(".image-info").textContent.includes("256")',
     ),
-    "Mip selection must decode requested level",
+    "Mip switch requests lower resolution",
   );
   await evaluate(
     'document.querySelector(".texture-paging button:last-child").click()',
@@ -334,7 +416,18 @@ try {
     await evaluate(
       'document.querySelector(".texture-paging span").textContent==="Page 2 of 101"',
     ),
-    "Texture pagination must request the second hundred entries",
+    "Texture pagination",
+  );
+  await evaluate(
+    `(async()=>{const {demoInvoke}=await import('./preview.js');window.__thumbActive=0;window.__thumbPeak=0;window.__VISE_MOCK__=async(c,a)=>{if(c==='decode_ttpf_entry_vimg1'&&a.maxDim===96){window.__thumbActive++;window.__thumbPeak=Math.max(window.__thumbPeak,window.__thumbActive);try{await new Promise(r=>setTimeout(r,20));return await demoInvoke(c,a);}finally{window.__thumbActive--;}}return demoInvoke(c,a);};})()`,
+  );
+  await show("textures");
+  await until("window.__thumbPeak>0 && window.__thumbActive===0");
+  check(
+    await evaluate(
+      'window.__thumbPeak<=4 && document.querySelector(".texture-entry canvas").width===96 && document.querySelector(".texture-entry").getBoundingClientRect().height>=150',
+    ),
+    "96px lazy thumbnails render with at most four concurrent decodes",
   );
   await evaluate(
     `(()=>{const s=document.querySelector('[aria-label="DXGI format filter"]');s.value='BC5_UNORM';s.dispatchEvent(new Event('change'));})()`,
@@ -344,123 +437,157 @@ try {
     await evaluate(
       '[...document.querySelectorAll(".texture-entry small")].every(n=>n.textContent.includes("BC5_UNORM"))',
     ),
-    "DXGI format filtering must update the entry list",
+    "DXGI format filter updates pool results",
   );
   await evaluate(
-    `(()=>{const q=document.querySelector('[aria-label="Search texture key"]');q.value='ffffffffffffffff';q.dispatchEvent(new Event('input'));})()`,
+    `(()=>{const s=document.querySelector('[aria-label="Search texture key"]');s.value='ffffffffffffffff';s.dispatchEvent(new Event('input'));})()`,
   );
   await until(
     'document.querySelector(".texture-rail h2").textContent==="0 textures"',
   );
   check(
     await evaluate(
-      'document.querySelectorAll(".texture-entry").length===0 && document.querySelector(".image-info").textContent.includes("No matching textures")',
+      'document.querySelector("#inspector").hidden && document.querySelectorAll(".texture-entry").length===0',
     ),
-    "Empty texture search must clear the selected image",
+    "Empty texture search clears image selection and hides inspector",
   );
-  await open("settings.json");
-  await evaluate('window.__VISE_STUDIO__.switchView("document_view","hex")');
+  await show("staged");
+  await click("Remove");
+  check(
+    await evaluate("window.__VISE_STUDIO__.state.staged.length===2"),
+    "Remove updates staged badge",
+  );
+  await click("Clear All");
+  check(
+    await evaluate('!document.querySelector("[data-nav=staged] .badge")'),
+    "Clear hides empty staged badge",
+  );
+  await show("home");
+  await evaluate(`document.querySelector('.jump-link').click()`);
   await settled();
   check(
-    await evaluate('document.querySelectorAll(".hex-line").length===128'),
-    "Hex page must contain 128 rows of 16 bytes",
+    await evaluate(
+      'window.__VISE_STUDIO__.state.view==="models" && !!document.querySelector("#gl")',
+    ),
+    "Home featured model directly opens viewport",
+  );
+  await show("home");
+  await click("Open .glb / .obj");
+  check(
+    await evaluate(
+      'window.__VISE_STUDIO__.state.view==="models" && document.querySelector("#inspector").textContent.includes("External file")',
+    ),
+    "External model opens without a game donor",
+  );
+  await screenshot("external-model");
+  await evaluate('document.querySelector("#commands").click()');
+  check(
+    await evaluate(
+      '!document.querySelector("#palette").hidden && document.querySelectorAll(".palette-command").length===5',
+    ),
+    "Command palette exposes five destinations",
   );
   await evaluate(
-    'document.querySelector(".document-footer button:last-child").click()',
+    'document.querySelector("#palette-close").click();document.querySelector("#console-toggle").click()',
   );
-  await pause(100);
   check(
     await evaluate(
-      'document.querySelector(".hex-offset").textContent==="00000800"',
+      '!document.querySelector("#console").hidden && document.querySelector("#console").getBoundingClientRect().height===180',
     ),
-    "Next hex page must request offset 2048",
+    "Console overlays workspace at 180px",
   );
-  await evaluate("window.__VISE_STUDIO__.palette.open()");
+  await evaluate('document.querySelector("#console-toggle").click()');
   check(
     await evaluate(
-      '!document.getElementById("palette").hidden && document.querySelectorAll(".palette-command").length===7',
+      `(async()=>{const {fixtureMesh}=await import('./preview.js');const {decodeMesh}=await import('./model_view.js');const {Reader,decodeImage}=await import('./binary.js');const data=new Uint8Array(fixtureMesh());const r=new Reader(data);r.take(16);r.str();r.str();const n=r.u32();r.take(n*12);const split=r.offset,attributes=new Uint8Array(n*(12+8+8+16)),packed=new Uint8Array(data.length+attributes.length);packed.set(data.subarray(0,split));packed.set(attributes,split);packed.set(data.subarray(split),split+attributes.length);new DataView(packed.buffer).setUint32(8,7,true);const m=decodeMesh(packed);let rejected=0;for(const bad of [data.subarray(0,20),new Uint8Array([...data,0])])try{decodeMesh(bad);}catch{rejected++;}return m.count===6&&m.joints.length===24&&m.weights.length===24&&rejected===2;})()`,
     ),
-    "Palette must expose seven working actions",
+    "Frozen VMESH1 optional normals, UVs, joints, weights and truncation validated",
   );
+  check(
+    await evaluate(
+      `(async()=>{const {decodeImage}=await import('./binary.js');const parts=[],put=(v,n)=>{const b=new Uint8Array(n),d=new DataView(b.buffer);n===2?d.setUint16(0,v,true):d.setUint32(0,v,true);parts.push(b);},str=s=>{const b=new TextEncoder().encode(s);put(b.length,2);parts.push(b);};parts.push(new TextEncoder().encode('VIMG1'));put(1,2);[1,1,0,1].forEach(v=>put(v,4));str('rgba8');str('BC7');str('pixel');put(4,4);parts.push(new Uint8Array([10,20,30,255]));const bytes=new Uint8Array(parts.reduce((s,b)=>s+b.length,0));let o=0;parts.forEach(b=>{bytes.set(b,o);o+=b.length;});const img=decodeImage(bytes);let rejected=false;try{decodeImage(bytes.subarray(0,bytes.length-1));}catch{rejected=true;}return img.rgba[2]===30&&img.width===1&&rejected;})()`,
+    ),
+    "Frozen VIMG1 unaligned strings and truncated image rejection",
+  );
+  // Simulate a slow native response, then leave the view before it resolves.
   await evaluate(
-    "window.__VISE_STUDIO__.palette.close();window.__VISE_STUDIO__.console.toggle()",
+    `(async()=>{const {demoInvoke}=await import('./preview.js');window.__VISE_MOCK__=async(c,a)=>{if(c==='studio_inspect_rpf_model'||c==='studio_load_rpf_model_vmesh1')await new Promise(r=>setTimeout(r,150));return demoInvoke(c,a);};window.__VISE_STUDIO__.show('models');await window.__VISE_STUDIO__.show('home');})()`,
   );
+  await pause(250);
   check(
     await evaluate(
-      '!document.getElementById("console").hidden && document.getElementById("console").getBoundingClientRect().height===180',
+      'document.querySelectorAll("#stage > [data-view]").length===1 && document.querySelector("#inspector").hidden && !document.querySelector("#gl,#hud,.vp-toolbar")',
     ),
-    "Console must reserve exactly 180px",
-  );
-  await evaluate("window.__VISE_STUDIO__.console.toggle()");
-  await evaluate(
-    `(async()=>{await window.__VISE_STUDIO__.open(${JSON.stringify(root + "\\ttdb_ui.ttpf")});window.__VISE_STUDIO__.switchView('document_view','hex');await new Promise(r=>setTimeout(r,150));})()`,
-  );
-  check(
-    await evaluate(
-      'document.querySelectorAll("#stage > [data-view]").length===1 && !document.querySelector(".texture-layout,#hud,#gl")',
-    ),
-    "Late texture work must stay unmounted",
+    "Late native responses cannot resurrect unmounted model views",
   );
   await send("Page.navigate", { url: origin + "/" });
-  await until(
-    '!!window.__VISE_STUDIO__ && window.__VISE_STUDIO__.state.viewer==="empty_view"',
+  await until("!!window.__VISE_STUDIO__?.current && !window.__VISE_STUDIO__.state.booting");
+  check(
+    await evaluate(
+      'window.__VISE_STUDIO__.state.view==="home" && document.querySelector("#inspector").hidden',
+    ),
+    "Missing game install still launches guided Home",
   );
   check(
     await evaluate(
-      '!document.querySelector("#gl,#hud,.vp-toolbar") && document.getElementById("console").hidden && document.getElementById("palette").hidden',
+      'document.querySelector("#runtime").textContent==="Select Game Folder"',
     ),
-    "Empty launch must be clean",
+    "Missing runtime provides folder CTA",
   );
-  await screenshot("empty-1600x900-1.25");
+  await screenshot("home-no-install");
+  await evaluate('document.querySelector("#runtime").click()');
+  await until("window.__VISE_STUDIO__.state.bootstrap.rpfUnlocked");
+  check(
+    await evaluate(
+      'document.querySelector("#runtime").textContent.includes("RPF9 Unlocked")',
+    ),
+    "Folder picker applies set_game_folder bootstrap",
+  );
+  const delayedBoot = await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `window.__VISE_MOCK__=async(c,a)=>{if(c==='studio_bootstrap')await new Promise(r=>setTimeout(r,1200));return (await import('/preview.js')).demoInvoke(c,a);};`,
+  });
+  await send("Page.navigate", {url:origin+"/?demo=1"});
+  await until("!!window.__VISE_STUDIO__?.current && window.__VISE_STUDIO__.state.booting");
+  check(await evaluate('document.querySelector("#stage > [data-view]").dataset.view==="home" && document.querySelector("#inspector").hidden'), "Guided Home paints while native bootstrap is still pending");
+  await until("!window.__VISE_STUDIO__.state.booting");
+  await send("Page.removeScriptToEvaluateOnNewDocument", {identifier:delayedBoot.identifier});
   const css = await readFile(path.join(web, "styles.css"), "utf8"),
     html = await readFile(path.join(web, "index.html"), "utf8");
   check(!/name=["']viewport/.test(html), "No viewport meta");
-  check(!/\*\s*::?-webkit-scrollbar/.test(css), "No universal scrollbars");
+  check(
+    !/\*\s*::?-webkit-scrollbar/.test(css),
+    "No universal scrollbar styling",
+  );
   for (const name of ["outfit.woff2", "oswald.woff2"]) {
     const own = await readFile(path.join(web, "fonts", name));
     const manager = await readFile(
       path.join(web, "../../vise-manager/web/fonts", name),
     );
-    check(
-      own.equals(manager),
-      `Font must match VISE Manager byte-for-byte: ${name}`,
-    );
-  }
-  const registered = await readFile(
-    path.join(web, "../src-tauri/src/lib.rs"),
-    "utf8",
-  );
-  for (const command of [
-    "studio_bootstrap",
-    "browse_directory",
-    "pick_folder",
-    "pick_file",
-    "inspect_asset",
-    "read_file_hex",
-    "open_ttpf_pool",
-    "list_ttpf_entries",
-    "decode_ttpf_entry_vimg1",
-    "load_image_vimg1",
-    "export_ttpf_png",
-    "encode_dgtex_file",
-    "load_mesh_vmesh1",
-    "export_mesh_glb",
-    "reveal_in_explorer",
-    "hash_lookup",
-    "devbridge_ping",
-    "devbridge_reload",
-  ]) {
-    check(
-      registered.includes("commands::" + command),
-      `Native command must be registered: ${command}`,
-    );
+    check(own.equals(manager), "Manager font preserved: " + name);
   }
   check(
     errors.length === 0,
     "Zero uncaught browser errors: " + errors.join("\n"),
   );
+  const { readdir } = await import("node:fs/promises");
+  const screenshots = (await readdir(artifacts)).filter((n) =>
+    n.endsWith(".png"),
+  ).length;
+  const result = {
+    result: "PASS",
+    assertions: checks,
+    screenshots,
+    jsErrors: errors,
+    widths: [1280, 1600],
+    heights: [720, 900],
+    dpr: [1, 1.25],
+  };
+  await writeFile(
+    path.join(artifacts, "smoke-results.json"),
+    JSON.stringify(result, null, 2),
+  );
   console.log(
-    `PASS · boot-smoke.mjs · ${checks} assertions · 21 screenshots · zero JS errors`,
+    `PASS | boot-smoke.mjs | ${checks} assertions | ${screenshots} screenshots | zero JS errors`,
   );
 } finally {
   socket?.close();

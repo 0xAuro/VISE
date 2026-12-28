@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: MIT
+import { el, button, scope, viewRoot, bytes, basename } from "./ui.js";
+import { decodeImage } from "./binary.js";
+export function mount(ctx, options = {}) {
+  const root = viewRoot("archives"),
+    life = scope(root),
+    bar = el("div", "archive-bar"),
+    crumbs = el("div", "breadcrumbs"),
+    search = el("input"),
+    pills = el("div", "filter-pills"),
+    body = el("div", "archive-content pane-scroll");
+  let chain = options.archiveChain || [],
+    kind = "all",
+    seq = 0,
+    timer;
+  search.placeholder = "Search this archive";
+  search.setAttribute("aria-label", "Search archives");
+  bar.append(crumbs, search, pills);
+  for (const label of [
+    "All",
+    "Archives",
+    "Models",
+    "Textures",
+    "Meta/XML",
+    "Audio",
+  ]) {
+    const b = button(label, () => {
+      kind =
+        {
+          Archives: "archive",
+          Models: "model",
+          Textures: "texture",
+          "Meta/XML": "meta",
+          Audio: "audio",
+        }[label] || "all";
+      pills
+        .querySelectorAll("button")
+        .forEach((n) => n.classList.toggle("active", n === b));
+      life.ready = load();
+    });
+    b.classList.toggle("active", label === "All");
+    pills.append(b);
+  }
+  root.append(bar, body);
+  ctx.stage.append(root);
+  const args = (e) => ({ archiveChain: chain, entryIndex: e.entryIndex });
+  async function extract(e) {
+    const r = await ctx.invoke("studio_extract_rpf_entry", {
+      ...args(e),
+      outPath: null,
+    });
+    ctx.toast(r.saved ? "Saved: " + r.path : "Extract canceled");
+  }
+  function breadcrumbs(extra) {
+    crumbs.replaceChildren(
+      button("All Archives", () => {
+        chain = [];
+        life.ready = load();
+      }),
+    );
+    chain.forEach((c, i) => {
+      crumbs.append(
+        el("span", "muted", ">"),
+        button(basename(c), () => {
+          chain = chain.slice(0, i + 1);
+          life.ready = load();
+        }),
+      );
+    });
+    if (extra) crumbs.append(el("span", "muted", "> " + extra));
+  }
+  async function openEntry(e) {
+    if (e.isArchive || e.ext === "rpf") {
+      chain = [...chain, e.name || "#" + e.entryIndex];
+      life.ready = load();
+      return;
+    }
+    if (/^(zdr|zdd|zft)$/i.test(e.ext)) {
+      await ctx.show("models", { model: { ...e, archiveChain: [...chain] } });
+      return;
+    }
+    if (e.ext === "ztd") {
+      await dictionary(e);
+      return;
+    }
+    await documentView(e);
+  }
+  async function documentView(e) {
+    const id = ++seq;
+    ctx.inspect(null);
+    body.replaceChildren(el("div", "empty", "Reading document..."));
+    try {
+      const d = await ctx.invoke("studio_read_rpf_xml", args(e));
+      if (!life.alive || id !== seq) return;
+      breadcrumbs(d.name);
+      body.replaceChildren();
+      const toolbar = el("div", "toolbar"),
+        editor = el("textarea", "xml-editor pane-scroll"),
+        hex = el("pre", "hex-view pane-scroll"),
+        feedback = el("div", "inline-feedback");
+      editor.setAttribute("aria-label", "XML editor");
+      editor.value = d.text || "";
+      editor.spellcheck = false;
+      editor.readOnly = !d.editable || editor.value.length > 1048576;
+      hex.textContent = (d.hexBytes || []).reduce(
+        (out, b, i) =>
+          out +
+          (i % 16 === 0
+            ? (i ? "\n" : "") + i.toString(16).padStart(8, "0") + "  "
+            : "") +
+          b.toString(16).padStart(2, "0") +
+          " ",
+        "",
+      );
+      hex.hidden = true;
+      const stage = button(
+        "Stage XML Edit",
+        () =>
+          ctx.run(async () => {
+            stage.disabled = true;
+            try {
+              await ctx.invoke("studio_stage_xml_edit", {
+                ...args(e),
+                xmlText: editor.value,
+              });
+              await ctx.refreshStaged();
+              feedback.textContent = "Staged: " + d.name;
+              ctx.toast(feedback.textContent);
+            } catch (err) {
+              feedback.textContent =
+                "Not staged: " + String(err.message || err);
+              stage.disabled = false;
+            }
+          }),
+        "accent",
+      );
+      stage.disabled = true;
+      editor.oninput = () =>
+        (stage.disabled = editor.readOnly || editor.value === d.text);
+      toolbar.append(
+        button("Back to archive", () => {
+          life.ready = load();
+        }),
+        button("XML / Meta", () => {
+          editor.hidden = false;
+          hex.hidden = true;
+        }),
+        button("Hex", () => {
+          editor.hidden = true;
+          hex.hidden = false;
+        }),
+        stage,
+        button("Extract File", () => ctx.run(() => extract(e))),
+      );
+      body.append(toolbar, editor, hex, feedback);
+      body.classList.add("document-open");
+      ctx.inspect(
+        d.name,
+        {
+          Format: d.format,
+          Size: bytes(d.size),
+          Editable: d.editable ? "Yes" : "No",
+        },
+        [["Extract File", () => extract(e)]],
+      );
+    } catch (err) {
+      if (life.alive && id === seq)
+        body.replaceChildren(
+          el("div", "empty", String(err.message || err)),
+          button("Back to archive", () => {
+            life.ready = load();
+          }),
+        );
+    }
+  }
+  async function dictionary(e) {
+    const id = ++seq;
+    body.replaceChildren(el("div", "empty", "Reading texture dictionary..."));
+    try {
+      const d = await ctx.invoke("studio_list_ztd_textures", args(e));
+      if (!life.alive || id !== seq) return;
+      breadcrumbs(e.name);
+      body.replaceChildren();
+      const list = el("div", "dictionary-list"),
+        surface = el("div", "dictionary-surface"),
+        canvas = el("canvas"),
+        status = el("p", "muted");
+      surface.append(canvas, status);
+      body.append(
+        button("Back to archive", () => {
+          life.ready = load();
+        }),
+        list,
+        surface,
+      );
+      let selected = 0,
+        decodeSeq = 0;
+      async function decode(t, i) {
+        const request = ++decodeSeq;
+        const payload = await ctx.invoke("studio_decode_ztd_texture_vimg1", {
+          ...args(e),
+          textureIndex: t.index ?? i,
+        });
+        if (!life.alive || id !== seq || request !== decodeSeq) return;
+        selected = t.index ?? i;
+        const img = decodeImage(payload);
+        canvas.width = img.width;
+        canvas.height = img.height;
+        canvas
+          .getContext("2d")
+          .putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
+        status.textContent = `${t.name || "Texture " + i} \u00b7 ${img.width} \u00d7 ${img.height}`;
+        ctx.inspect(e.name, {
+          Texture: t.name || i,
+          Dimensions: `${img.width} \u00d7 ${img.height}`,
+          Format: img.format,
+        });
+      }
+      const textures = d.textures || d.entries || [];
+      textures.forEach((t, i) =>
+        list.append(
+          button(t.name || t.keyHex || "Texture " + i, () =>
+            ctx.run(() => decode(t, i)),
+          ),
+        ),
+      );
+      surface.append(
+        button(
+          "Export PNG",
+          () =>
+            ctx.run(async () => {
+              const r = await ctx.invoke("studio_export_ztd_png", {
+                ...args(e),
+                textureIndex: selected,
+                outPath: null,
+              });
+              ctx.toast(r.saved ? "Saved: " + r.path : "Export canceled");
+            }),
+          "accent",
+        ),
+      );
+      if (textures.length) await decode(textures[0], 0);
+    } catch (err) {
+      if (life.alive && id === seq)
+        body.replaceChildren(el("div", "empty", String(err.message || err)));
+    }
+  }
+  async function load() {
+    const id = ++seq;
+    ctx.inspect(null);
+    body.classList.remove("document-open");
+    breadcrumbs();
+    try {
+      let entries;
+      if (chain.length) {
+        const data = await ctx.invoke("studio_rpf_tree", {
+          archiveChain: chain,
+          query: search.value || null,
+          filterKind: kind === "all" ? null : kind,
+        });
+        entries = data.entries;
+      } else
+        entries = ctx.state.bootstrap.rpfArchives.map((a) => ({
+          ...a,
+          isArchive: true,
+          ext: "rpf",
+          kind: "archive",
+        }));
+      if (!life.alive || id !== seq) return;
+      const visible = entries.filter(
+        (e) =>
+          !/(?:\.dll|\.exe|\.xvd)$/i.test(e.name) &&
+          (!search.value ||
+            e.name.toLowerCase().includes(search.value.toLowerCase())) &&
+          (kind === "all" || e.kind === kind),
+      );
+      const table = el("table", "archive-table"),
+        thead = el("thead"),
+        tr = el("tr"),
+        tbody = el("tbody");
+      for (const title of ["Name", "Type", "Size", "Quick Action"])
+        tr.append(el("th", "", title));
+      thead.append(tr);
+      for (const e of visible) {
+        const row = el("tr");
+        row.tabIndex = 0;
+        row.onclick = () =>
+          ctx.run(() =>
+            chain.length
+              ? openEntry(e)
+              : ((chain = [e.path]), (life.ready = load())),
+          );
+        row.onkeydown = (event) => {
+          if (event.key === "Enter") row.click();
+        };
+        row.append(
+          el("td", "asset-table-name", e.name),
+          el("td", "muted", (e.ext || e.kind).toUpperCase()),
+          el("td", "mono", bytes(e.size)),
+        );
+        const action = el("td");
+        action.append(
+          button(
+            e.isArchive
+              ? "Open archive"
+              : e.kind === "model"
+                ? "Open in 3D"
+                : e.ext === "ztd"
+                  ? "View textures"
+                  : "Inspect",
+            (event) => {
+              event.stopPropagation();
+              row.click();
+            },
+          ),
+        );
+        row.append(action);
+        tbody.append(row);
+      }
+      table.append(thead, tbody);
+      body.replaceChildren(table);
+      if (!visible.length)
+        body.append(el("div", "empty", "No matching archive entries."));
+    } catch (err) {
+      if (life.alive && id === seq)
+        body.replaceChildren(
+          el("div", "empty", String(err.message || err)),
+          button("Try again", () => {
+            life.ready = load();
+          }),
+        );
+    }
+  }
+  search.oninput = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => (life.ready = load()), 180);
+  };
+  life.add(() => {
+    ++seq;
+    clearTimeout(timer);
+  });
+  life.ready = load();
+  return life;
+}

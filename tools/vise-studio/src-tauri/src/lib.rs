@@ -2,6 +2,7 @@
 
 mod commands;
 mod state;
+mod v3;
 
 pub use commands::run_self_test;
 pub use state::{APP_NAME, APP_VERSION, GAME_BUILD};
@@ -31,6 +32,26 @@ pub fn run() {
             commands::hash_lookup,
             commands::devbridge_ping,
             commands::devbridge_reload,
+            commands::set_game_folder,
+            v3::studio_rpf_tree,
+            v3::studio_extract_rpf_entry,
+            v3::studio_index_models,
+            v3::studio_load_rpf_model_vmesh1,
+            v3::studio_inspect_rpf_model,
+            v3::studio_export_rpf_model_glb,
+            v3::studio_list_ztd_textures,
+            v3::studio_decode_ztd_texture_vimg1,
+            v3::studio_export_ztd_png,
+            v3::studio_read_rpf_xml,
+            v3::studio_stage_texture_replace,
+            v3::studio_stage_model_replace,
+            v3::studio_stage_xml_edit,
+            v3::studio_list_staged,
+            v3::studio_remove_staged,
+            v3::studio_clear_staged,
+            v3::studio_install_staged,
+            v3::studio_export_staged_zip,
+            v3::list_runner_mods,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VISE Studio");

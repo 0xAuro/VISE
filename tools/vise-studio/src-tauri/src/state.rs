@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use crate::v3::{IndexedModel, RpfSession, StagedChange};
 
 use serde::{Deserialize, Serialize};
 use vise_hash::NameDict;
@@ -54,6 +56,10 @@ pub struct StudioState {
     pub bridge: Mutex<DevBridgeConfig>,
     pub blender_sha: Mutex<Option<String>>,
     pub names: Mutex<NameDict>,
+    pub game_override: Mutex<Option<PathBuf>>,
+    pub session: Mutex<Option<Arc<RpfSession>>>,
+    pub model_index: Mutex<Option<Vec<IndexedModel>>>,
+    pub staged: Mutex<Vec<StagedChange>>,
 }
 
 impl StudioState {
@@ -82,6 +88,10 @@ impl StudioState {
             bridge: Mutex::new(DevBridgeConfig::default()),
             blender_sha: Mutex::new(None),
             names: Mutex::new(names),
+            game_override: Mutex::new(None),
+            session: Mutex::new(None),
+            model_index: Mutex::new(None),
+            staged: Mutex::new(Vec::new()),
         }
     }
 }
@@ -96,7 +106,11 @@ impl StudioState {
         let bridge = self.bridge.lock().map(|g| g.port as usize).unwrap_or(0);
         let blender = self.blender_sha.lock().map(|g| usize::from(g.is_some())).unwrap_or(0);
         let names = self.names.lock().map(|g| g.search("calib", 1).len()).unwrap_or(0);
-        project + hint + scene + runner + bridge + blender + names
+        let game = self.game_override.lock().map(|g| usize::from(g.is_some())).unwrap_or(0);
+        let session = self.session.lock().map(|g| usize::from(g.is_some())).unwrap_or(0);
+        let models = self.model_index.lock().map(|g| g.as_ref().map(|v| v.len()).unwrap_or(0)).unwrap_or(0);
+        let staged = self.staged.lock().map(|g| g.len()).unwrap_or(0);
+        project + hint + scene + runner + bridge + blender + names + game + session + models + staged
     }
 }
 

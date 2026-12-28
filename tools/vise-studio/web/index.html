@@ -1,71 +1,60 @@
 <!doctype html>
-<!-- SPDX-License-Identifier: MIT -->
 <html lang="en" data-theme="vice-dusk">
   <head>
     <meta charset="utf-8" />
     <title>VISE Studio</title>
     <link rel="stylesheet" href="styles.css" />
-    <script type="module" src="app.js"></script>
   </head>
   <body>
     <div id="app">
       <header id="topbar">
-        <div class="wordmark"><span>VISE</span> STUDIO</div>
-        <span id="build" class="pill">1.0.2.1</span
-        ><label class="runner-label" for="runner">Runner</label
-        ><select id="runner" aria-label="Runner" hidden></select
-        ><button id="open-folder">Open Folder</button
-        ><button id="open-model">Open Model</button>
-        <div class="spacer"></div>
-        <span id="preview-label" class="muted" hidden>Browser preview</span
-        ><button id="bridge" class="pill"><i></i> DevBridge · Offline</button
-        ><button id="theme">Midnight</button>
+        <div class="wordmark"><b>VISE</b> STUDIO</div>
+        <span class="pill">1.0.2.1</span
+        ><button id="runtime">Select Game Folder</button
+        ><label class="runner-label"
+          >Runner
+          <select id="runner" aria-label="Active Runner"></select></label
+        ><span class="top-spacer"></span
+        ><span id="bridge" class="pill">DevBridge &middot; Offline</span
+        ><button id="theme" aria-pressed="false">Midnight</button>
       </header>
-      <nav id="viewbar" aria-label="Location">
-        <button id="back" title="Back" aria-label="Back">←</button
-        ><button id="up" title="Go up" aria-label="Go up">↑</button>
-        <div id="breadcrumbs"></div>
-        <div id="view-switch" class="segments"></div>
-      </nav>
-      <main id="workspace">
-        <aside id="explorer" aria-label="Explorer"></aside>
-        <section id="stage" aria-label="Asset viewer"></section>
+      <div id="workspace">
+        <nav id="rail" aria-label="Workspace">
+          <div class="rail-caption">WORKSPACE</div>
+          <div id="destinations"></div>
+          <div class="rail-bottom">
+            <button id="runner-mods">View Runner Mods</button
+            ><button id="commands">Search commands <kbd>Ctrl K</kbd></button>
+            <p>
+              GTA VI MOD STUDIO<br /><span>Read. Create. Make it yours.</span>
+            </p>
+          </div>
+        </nav>
+        <main id="stage"></main>
         <aside
           id="inspector"
           class="pane-scroll"
-          aria-label="Inspector"
+          aria-label="Asset Inspector"
+          hidden
         ></aside>
-      </main>
-      <section id="console" class="pane-scroll" hidden aria-label="Console">
-        <div class="console-head">
-          CONSOLE <button id="clear-console">Clear</button>
-        </div>
-        <pre id="console-log" role="log"></pre>
-      </section>
-      <footer id="status">
-        <span id="status-text" role="status">Starting Studio…</span>
-        <div class="status-tools">
-          <kbd>Ctrl+K</kbd
-          ><button id="console-toggle" aria-expanded="false">Console ↑</button>
-        </div>
-      </footer>
-    </div>
-    <div
-      id="palette"
-      hidden
-      role="dialog"
-      aria-modal="true"
-      aria-label="Command palette"
-    >
-      <div class="palette-box">
-        <input
-          id="palette-search"
-          placeholder="Type a command…"
-          aria-label="Find command"
-        />
-        <div id="palette-results"></div>
-        <div class="palette-hint">↑ ↓ navigate · Enter run · Esc close</div>
       </div>
+      <footer id="statusbar">
+        <span id="status-text">Starting VISE Studio?</span
+        ><button id="console-toggle">Console</button>
+      </footer>
+      <div id="console" class="pane-scroll" hidden></div>
+      <div id="palette" hidden>
+        <div class="palette-box">
+          <input
+            aria-label="Search commands"
+            placeholder="Where would you like to go?"
+          />
+          <div id="palette-results"></div>
+          <button id="palette-close">Close &middot; Esc</button>
+        </div>
+      </div>
+      <div id="toast" role="status" hidden></div>
     </div>
+    <script type="module" src="app.js"></script>
   </body>
 </html>

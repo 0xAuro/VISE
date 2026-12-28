@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MIT
+import { el, button, scope, viewRoot, basename, bytes } from "./ui.js";
+import { mount as renderer } from "./model_view.js";
+export function mount(ctx, options = {}) {
+  const root = viewRoot("models"),
+    life = scope(root),
+    rail = el("section", "catalog"),
+    head = el("div", "catalog-head"),
+    list = el("div", "model-list pane-scroll"),
+    viewport = el("div", "model-viewport"),
+    search = el("input"),
+    pills = el("div", "filter-pills"),
+    pager = el("div", "catalog-pager");
+  let child,
+    seq = 0,
+    loadSeq = 0,
+    offset = 0,
+    total = 0,
+    category = "all",
+    timer,
+    selected = null;
+  search.placeholder = "Search models or hashes";
+  search.setAttribute("aria-label", "Search models");
+  head.append(
+    el("div", "eyebrow", "3D MODELS"),
+    el("h2", "", "Model catalog"),
+    search,
+    pills,
+    button("Open Local .glb/.obj", () => ctx.run(ctx.pickModel)),
+  );
+  for (const c of ["All", "Vehicles", "Peds", "Props", "Weapons", "World"]) {
+    const b = button(c, () => {
+      category = c.toLowerCase();
+      offset = 0;
+      pills
+        .querySelectorAll("button")
+        .forEach((n) => n.classList.toggle("active", n === b));
+      life.ready = load();
+    });
+    b.classList.toggle("active", c === "All");
+    pills.append(b);
+  }
+  rail.append(head, list, pager);
+  root.append(rail, viewport);
+  ctx.stage.append(root);
+  async function exportModel() {
+    const r = await ctx.invoke(
+      selected.external ? "export_mesh_glb" : "studio_export_rpf_model_glb",
+      selected.external
+        ? { sourcePath: selected.path, outPath: null }
+        : {
+            archiveChain: selected.archiveChain,
+            entryIndex: selected.entryIndex,
+            outPath: null,
+          },
+    );
+    ctx.toast(r.saved ? `Saved: ${r.path}` : "Export canceled");
+  }
+  async function replaceModel() {
+    if (selected.external) return;
+    const glbPath = await ctx.invoke("pick_file", {
+      title: "Replace model with GLB",
+      extensions: ["glb"],
+    });
+    if (!glbPath) return;
+    await ctx.invoke("studio_stage_model_replace", {
+      archiveChain: selected.archiveChain,
+      entryIndex: selected.entryIndex,
+      glbPath,
+    });
+    await ctx.refreshStaged();
+    ctx.toast("Staged: " + selected.name);
+  }
+  async function select(m) {
+    const id = ++loadSeq;
+    selected = m;
+    child?.dispose();
+    viewport.replaceChildren();
+    ctx.inspect(null);
+    list
+      .querySelectorAll("button")
+      .forEach((n) =>
+        n.classList.toggle(
+          "selected",
+          n.dataset.key === JSON.stringify([m.archiveChain, m.entryIndex]),
+        ),
+      );
+    const asset = { ...m, path: m.path || m.name };
+    child = renderer({
+      ...ctx,
+      stage: viewport,
+      asset,
+      pickModel: ctx.pickModel,
+      exportModel,
+      replaceModel,
+      loadMesh: () =>
+        ctx.invoke(
+          m.external ? "load_mesh_vmesh1" : "studio_load_rpf_model_vmesh1",
+          m.external
+            ? { path: m.path }
+            : { archiveChain: m.archiveChain, entryIndex: m.entryIndex },
+        ),
+    });
+    const meshReady = child.ready;
+    try {
+      if (m.external) {
+        ctx.inspect(
+          m.name,
+          {
+            Source: "External file \u00b7 not a game entry",
+            Format: m.name.split(".").pop(),
+          },
+          [["Export GLB", exportModel]],
+        );
+      } else {
+        const d = await ctx.invoke("studio_inspect_rpf_model", {
+          archiveChain: m.archiveChain,
+          entryIndex: m.entryIndex,
+        });
+        if (!life.alive || id !== loadSeq) return;
+        ctx.inspect(
+          d.name,
+          {
+            Archive: d.archiveLabel,
+            Size: bytes(d.size),
+            Vertices: d.vertexCount,
+            Triangles: d.triangleCount,
+            Bones: d.boneCount,
+            Shaders: d.shaders,
+            Textures: d.textureNames,
+            "Bounds min": d.boundsMin,
+            "Bounds max": d.boundsMax,
+          },
+          [
+            ["Export GLB", exportModel],
+            ["Replace with GLB", replaceModel],
+          ],
+        );
+      }
+      await meshReady;
+    } catch (e) {
+      if (life.alive && id === loadSeq) ctx.toast(String(e.message || e));
+    }
+  }
+  async function load() {
+    const id = ++seq;
+    try {
+      const page = await ctx.invoke("studio_index_models", {
+        category,
+        query: search.value || null,
+        offset,
+        limit: 80,
+      });
+      if (!life.alive || id !== seq) return;
+      total = page.total;
+      ctx.state.modelCount = total;
+      ctx.updateCounts();
+      list.replaceChildren();
+      for (const m of page.items.filter((m) =>
+        /^(zdr|zdd|zft)$/i.test(m.ext || m.name.split(".").pop()),
+      )) {
+        const row = button(
+          "",
+          () => {
+            life.ready = select(m);
+          },
+          "model-row",
+        );
+        row.dataset.key = JSON.stringify([m.archiveChain, m.entryIndex]);
+        row.append(
+          el("strong", "", m.name),
+          el("small", "", m.archiveLabel || m.category),
+        );
+        list.append(row);
+      }
+      pager.replaceChildren();
+      const prev = button("Prev", () => {
+          offset = Math.max(0, offset - 80);
+          life.ready = load();
+        }),
+        next = button("Next", () => {
+          offset += 80;
+          life.ready = load();
+        });
+      prev.disabled = offset === 0;
+      next.disabled = offset + 80 >= total;
+      pager.append(
+        prev,
+        el(
+          "span",
+          "",
+          `${Math.floor(offset / 80) + 1} / ${Math.max(1, Math.ceil(total / 80))}`,
+        ),
+        next,
+      );
+      if (!selected && page.items.length)
+        await select(options.model || page.items[0]);
+      if (!page.items.length) {
+        list.append(
+          el(
+            "p",
+            "empty-catalog",
+            page.indexing ? "Indexing models..." : "No matching models.",
+          ),
+        );
+      }
+    } catch (e) {
+      if (life.alive) {
+        list.replaceChildren(el("p", "empty-catalog", String(e.message || e)));
+      }
+    }
+  }
+  search.oninput = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      offset = 0;
+      life.ready = load();
+    }, 180);
+  };
+  life.add(() => {
+    ++seq;
+    ++loadSeq;
+    clearTimeout(timer);
+    child?.dispose();
+  });
+  life.ready = options.external
+    ? select({
+        external: true,
+        path: options.external,
+        name: basename(options.external),
+      })
+    : options.model
+      ? Promise.all([select(options.model), load()])
+      : load();
+  return life;
+}

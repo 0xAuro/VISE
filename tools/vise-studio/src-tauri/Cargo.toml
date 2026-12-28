@@ -37,3 +37,6 @@ vise-scene = { path = "../crates/vise-scene" }
 vise-gltf = { path = "../crates/vise-gltf" }
 vise-project = { path = "../crates/vise-project" }
 vise-push = { path = "../crates/vise-push" }
+vise-vicerpf = { path = "../crates/vise-vicerpf" }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+vicerpf-core = "=0.16.0"

@@ -151,7 +151,7 @@ export function mount(ctx) {
   const toolbar = el("div", "vp-toolbar"),
     mode = el("select");
   mode.setAttribute("aria-label", "Render mode");
-  ["Lit", "Clay", "Wireframe"].forEach((v) => {
+  ["Lit", "Clay", "Wireframe", "Normals"].forEach((v) => {
     const o = el("option", "", v);
     o.value = v;
     mode.append(o);
@@ -204,18 +204,17 @@ export function mount(ctx) {
     "Export GLB",
     () =>
       ctx.run(async () => {
-        const result = await ctx.invoke("export_mesh_glb", {
-          sourcePath: ctx.asset.path,
-          outPath: null,
-        });
-        ctx.log(
-          result.saved
-            ? `Exported ${result.path || ctx.asset.name}`
-            : "Export canceled",
-        );
+        await ctx.exportModel();
       }),
     "accent",
   );
+  const replaceBtn = button("Replace with GLB", () =>
+    ctx.run(ctx.replaceModel),
+  );
+  replaceBtn.disabled = true;
+  replaceBtn.title = ctx.asset.external
+    ? "Choose a donor game model in the catalog to replace"
+    : "Stage a GLB replacement";
   toolbar.append(
     frame,
     mode,
@@ -223,7 +222,7 @@ export function mount(ctx) {
     gridBtn,
     turnBtn,
     exportBtn,
-    button("Open Model", ctx.pickModel),
+    replaceBtn,
   );
   control.push(frame, mode, boundsBtn, gridBtn, turnBtn, exportBtn);
   control.forEach((b) => (b.disabled = true));
@@ -291,7 +290,7 @@ layout(location=0) in vec3 position;layout(location=1) in vec3 normal;uniform ma
       compile(
         gl.FRAGMENT_SHADER,
         `#version 300 es
-precision highp float;in vec3 n;uniform vec3 color;uniform int lit;out vec4 result;void main(){float l=lit==1?.28+.72*max(dot(normalize(n),normalize(vec3(.5,-.6,1.0))),0.0):1.0;result=vec4(color*l,1.0);}`,
+precision highp float;in vec3 n;uniform vec3 color;uniform int lit;out vec4 result;void main(){float l=lit==1?.28+.72*max(dot(normalize(n),normalize(vec3(.5,-.6,1.0))),0.0):1.0;result=vec4(lit==2?normalize(n)*.5+.5:color*l,1.0);}`,
       ),
     );
     gl.linkProgram(program);
@@ -385,7 +384,10 @@ precision highp float;in vec3 n;uniform vec3 color;uniform int lit;out vec4 resu
     }
     gl.bindVertexArray(vao);
     gl.uniform3f(color, 0.78, 0.76, 0.83);
-    gl.uniform1i(lit, mode.value === "Wireframe" ? 0 : 1);
+    gl.uniform1i(
+      lit,
+      mode.value === "Normals" ? 2 : mode.value === "Wireframe" ? 0 : 1,
+    );
     if (mode.value === "Lit") gl.uniform3f(color, 0.87, 0.64, 0.73);
     if (mode.value === "Wireframe") {
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireBuffer);
@@ -457,9 +459,7 @@ precision highp float;in vec3 n;uniform vec3 color;uniform int lit;out vec4 resu
   });
   life.ready = (async () => {
     try {
-      const payload = await ctx.invoke("load_mesh_vmesh1", {
-        path: ctx.asset.path,
-      });
+      const payload = await ctx.loadMesh();
       if (!life.alive) return;
       mesh = decodeMesh(payload);
       radius = Math.max(
@@ -470,13 +470,9 @@ precision highp float;in vec3 n;uniform vec3 color;uniform int lit;out vec4 resu
       distance = radius * 3.1;
       hud.lastChild.textContent = `${mesh.count.toLocaleString()} verts · ${(mesh.indices.length / 3).toLocaleString()} tris · 1 submesh`;
       hud.append(el("div", "", `${mesh.material} · LOD ${mesh.lod}`));
-      if (/\.(zdr|zdd|zft)$/i.test(ctx.asset.path)) {
-        message.textContent =
-          "Drawable bounds preview. The current backend extracts bounds, not surface geometry. GLB export contains these bounds.";
-        message.hidden = false;
-      }
       init();
       control.forEach((b) => (b.disabled = false));
+      replaceBtn.disabled = !!ctx.asset.external;
       frameId = window.requestAnimationFrame(render);
       ctx.log(
         `Loaded ${ctx.asset.name} · ${mesh.count.toLocaleString()} vertices`,

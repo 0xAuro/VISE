@@ -1,456 +1,262 @@
-﻿// SPDX-License-Identifier: MIT
-import {
-  invoke,
-  normalizeInspection,
-  preview,
-  listenForModelDrop,
-} from "./ipc.js";
-import { el, button, basename, parentPath, bytes, category } from "./ui.js";
-import { createConsole } from "./console.js";
-import { createExplorer } from "./explorer.js";
-import { renderInspector } from "./inspector.js";
-import { createPalette } from "./command_palette.js";
-import * as explorerList from "./explorer_list.js";
-import * as emptyView from "./empty_view.js";
-import * as archiveView from "./archive_view.js";
-import * as textureView from "./texture_view.js";
-import * as modelView from "./model_view.js";
-import * as documentView from "./document_view.js";
-const modules = {
-  explorer_list: explorerList,
-  empty_view: emptyView,
-  archive_view: archiveView,
-  texture_view: textureView,
-  model_view: modelView,
-  document_view: documentView,
+// SPDX-License-Identifier: MIT
+import { invoke, preview } from "./ipc.js";
+import { el, button, icon } from "./ui.js";
+import { mount as home } from "./home_view.js";
+import { mount as models } from "./models_view.js";
+import { mount as textures } from "./textures_view.js";
+import { mount as archives } from "./archives_view.js";
+import { mount as staged } from "./staged_view.js";
+const $ = (s) => document.querySelector(s);
+const state = {
+  view: "home",
+  booting: true,
+  bootstrap: {
+    runners: [],
+    ttpfPools: [],
+    rpfArchives: [],
+    featuredModels: [],
+  },
+  staged: [],
+  runnerId: localStorage.getItem("vise.runner") || "",
+  modelCount: null,
 };
-export const state = {
-  runner: null,
-  cwd: "",
-  entries: [],
-  selected: null,
-  open: null,
-  viewer: "empty_view",
-  quickPlaces: [],
-  gameDir: null,
-  log: [],
-  demo: false,
-};
-const stage = document.getElementById("stage"),
-  consoleUI = createConsole();
-let current = null,
-  selectionSeq = 0,
-  navigationSeq = 0,
-  openSeq = 0,
-  texture = null,
-  history = [],
-  connected = false,
-  inspection = null;
+let current,
+  navigation = 0,
+  toastTimer;
+const destinations = [
+  ["home", "Home", "folder"],
+  ["models", "3D Models", "model"],
+  ["textures", "Textures", "texture"],
+  ["archives", "Archives", "archive"],
+  ["staged", "Staged Mod", "meta"],
+];
 function log(message) {
-  consoleUI.log(message);
-  state.log.push(String(message));
+  const line = String(message?.message || message);
+  $("#status-text").textContent = line;
+  $("#console").append(el("div", "", line));
+}
+function toast(message) {
+  $("#toast").textContent = message;
+  $("#toast").hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => ($("#toast").hidden = true), 4500);
+  log(message);
 }
 async function run(fn) {
   try {
     return await fn();
   } catch (e) {
-    log(e.message || e);
+    toast(String(e?.message || e));
   }
 }
-const ctx = {
-  state,
-  stage,
-  invoke,
-  log,
-  run,
-  refreshChrome: () => renderChrome(),
-  navigate: (path) => run(() => navigate(path)),
-  select: (entry) => run(() => select(entry)),
-  open: (entry) => run(() => open(entry)),
-  pickFolder: () => run(pickFolder),
-  pickModel: () => run(pickModel),
-  switchView: (name, mode) => show(name, mode),
-  onFilter: () => {
-    if (state.viewer === "explorer_list") show("explorer_list");
-  },
-  texture(entry) {
-    texture = entry;
-    renderInspector(
-      document.getElementById("inspector"),
-      inspection,
-      texture,
-      ctx,
-    );
-  },
-};
-const explorer = createExplorer(document.getElementById("explorer"), ctx);
-function inspector() {
-  renderInspector(
-    document.getElementById("inspector"),
-    inspection,
-    texture,
-    ctx,
-  );
+function runner() {
+  return state.bootstrap.runners?.find((r) => r.id === state.runnerId) || null;
 }
-function show(name, mode) {
-  current?.dispose();
-  stage.replaceChildren();
-  state.viewer = name;
-  current = modules[name].mount({
-    ...ctx,
-    asset: state.open,
-    entries: explorer.filtered(),
-    mode,
-  });
-  renderChrome();
-  return current;
-}
-function remember() {
-  if (state.cwd || state.open)
-    history.push({
-      cwd: state.cwd,
-      path: state.open?.path,
-      mode: state.viewer,
-    });
-  if (history.length > 60) history.shift();
-}
-async function select(entry) {
-  const id = ++selectionSeq;
-  state.selected = entry;
-  texture = null;
-  inspection = { ...entry };
-  inspector();
-  explorer.select(entry.path);
-  current?.select?.(entry.path);
-  document.getElementById("status-text").textContent =
-    `${entry.name}${entry.isDir || entry.size === undefined ? "" : ` · ${bytes(entry.size)}`}`;
-  if (entry.isDir) return;
-  try {
-    const a = normalizeInspection(
-      await invoke("inspect_asset", { path: entry.path }),
-    );
-    if (id !== selectionSeq) return;
-    inspection = a;
-    inspector();
-    document.getElementById("status-text").textContent = [a.name, bytes(a.size), a.magic].filter(Boolean).join(" · ");
-    return a;
-  } catch (e) {
-    if (id !== selectionSeq) return;
-    inspection = { ...entry, detailError: String(e.message || e) };
-    inspector();
-    return inspection;
+function nav() {
+  $("#destinations").replaceChildren();
+  for (const [id, label, kind] of destinations) {
+    const b = button("", () => show(id), "nav-item");
+    b.dataset.nav = id;
+    b.setAttribute("aria-current", id === state.view ? "page" : "false");
+    b.append(icon(kind), el("span", "", label));
+    const count =
+      id === "staged"
+        ? state.staged.length
+        : id === "models"
+          ? state.modelCount
+          : id === "textures"
+            ? state.bootstrap.ttpfCount
+            : id === "archives"
+              ? state.bootstrap.rpfCount
+              : null;
+    if (count) {
+      b.append(
+        el(
+          "small",
+          "badge " + (id === "staged" ? "pink" : ""),
+          count.toLocaleString(),
+        ),
+      );
+    }
+    $("#destinations").append(b);
   }
 }
-async function navigate(path, record = true) {
-  const id = ++navigationSeq;
-  ++openSeq;
-  ++selectionSeq;
-  if (record) remember();
-  log(`Opening ${path}`);
-  const listing = await invoke("browse_directory", { path });
-  if (id !== navigationSeq) return;
-  current?.dispose();
-  state.cwd = listing.cwd;
-  state.parent = listing.parent;
-  state.breadcrumbs = listing.breadcrumbs;
-  state.entries = listing.entries || [];
-  state.selected = null;
-  state.open = null;
-  inspection = null;
-  texture = null;
-  explorer.clearFilter();
-  explorer.update(state);
-  inspector();
-  show("explorer_list");
-  log(`${state.entries.length.toLocaleString()} entries · ${state.cwd}`);
-}
-async function open(entry, record = true) {
-  if (entry.isDir) return navigate(entry.path, record);
-  const id = ++openSeq;
-  if (record) remember();
-  const a = await select(entry);
-  if (id !== openSeq || !a) return;
-  state.open = a;
-  const type = category(entry);
-  show(
-    type === "archive"
-      ? "archive_view"
-      : type === "texture"
-        ? "texture_view"
-        : type === "model"
-          ? "model_view"
-          : "document_view",
+function inspect(title, facts, actions = []) {
+  const node = $("#inspector");
+  node.replaceChildren();
+  node.hidden = !title;
+  if (!title) return;
+  node.append(
+    el("div", "eyebrow", "ASSET INSPECTOR"),
+    el("h2", "inspector-name", title),
   );
+  const dl = el("dl", "inspector-facts");
+  for (const [k, v] of Object.entries(facts)) {
+    dl.append(
+      el("dt", "", k),
+      el("dd", "", Array.isArray(v) ? v.join(" \u00b7 ") : (v ?? "--")),
+    );
+  }
+  node.append(dl);
+  const a = el("div", "inspector-actions");
+  actions.forEach(([text, fn]) =>
+    a.append(
+      button(text, () => run(fn), text.startsWith("Export") ? "accent" : ""),
+    ),
+  );
+  node.append(a);
+}
+async function refreshStaged() {
+  state.staged = await invoke("studio_list_staged");
+  nav();
 }
 async function pickFolder() {
   const path = await invoke("pick_folder");
-  if (path) {
-    if (preview) {
-      const b = await invoke("studio_bootstrap");
-      state.quickPlaces = b.quickPlaces || [];
-      state.gameDir = b.gameDir;
-      state.demo = !!b.demo;
-    }
-    await navigate(path);
-  }
+  if (!path) return;
+  await bootstrap(await invoke("set_game_folder", { path }));
+  await show("home");
 }
 async function pickModel() {
   const path = await invoke("pick_file", {
-    title: "Open 3D Model",
-    extensions: ["glb", "obj", "zdr", "zdd", "zft"],
+    title: "Open local 3D model",
+    extensions: ["glb", "obj"],
   });
-  if (path) await open({ path, name: basename(path), kind: "model" });
+  if (path) await show("models", { external: path });
 }
-function theme() {
-  const html = document.documentElement;
-  const value = html.dataset.theme === "midnight" ? "vice-dusk" : "midnight";
-  html.dataset.theme = value;
-  document.getElementById("theme").textContent =
-    value === "midnight" ? "Vice Dusk" : "Midnight";
-  try {
-    window.localStorage?.setItem("vise-studio-theme", value);
-  } catch {}
-}
-async function ping(reload = false, quiet = false) {
-  if (reload && connected) {
-    const result = await invoke("devbridge_reload");
-    log(result);
-    return;
-  }
-  let status;
-  try {
-    status = await invoke("devbridge_ping");
-  } catch (error) {
-    connected = false;
-    const bridge = document.getElementById("bridge");
-    bridge.replaceChildren(
-      el("i"),
-      document.createTextNode(" DevBridge · Offline"),
-    );
-    bridge.classList.remove("live");
-    throw error;
-  }
-  connected = !!status.connected;
-  const b = document.getElementById("bridge");
-  b.replaceChildren(
-    el("i"),
-    document.createTextNode(` DevBridge · ${connected ? "Live" : "Offline"}`),
+async function bootstrap(data) {
+  state.bootstrap = {
+    runners: [],
+    ttpfPools: [],
+    rpfArchives: [],
+    featuredModels: [],
+    ...data,
+  };
+  state.bootstrap.rpfArchives = state.bootstrap.rpfArchives.filter((a) =>
+    /\.rpf$/i.test(a.name),
   );
-  b.classList.toggle("live", connected);
-  b.title = status.detail || status.endpoint || "";
-  if (!quiet)
-    log(status.detail || `DevBridge ${connected ? "Live" : "Offline"}`);
+  state.bootstrap.ttpfPools = state.bootstrap.ttpfPools.filter((a) =>
+    /\.ttpf$/i.test(a.name),
+  );
+  const unlocked = data.exeFound && data.rpfUnlocked;
+  $("#runtime").textContent = unlocked ? "RPF9 Unlocked" : "Select Game Folder";
+  $("#runtime").className = unlocked ? "runtime-ok" : "runtime-cta";
+  $("#runtime").onclick = () => run(pickFolder);
+  $("#runner").replaceChildren();
+  for (const r of state.bootstrap.runners) {
+    const o = el("option", "", r.label);
+    o.value = r.id;
+    $("#runner").append(o);
+  }
+  if (!state.bootstrap.runners.some((r) => r.id === state.runnerId))
+    state.runnerId = state.bootstrap.runners[0]?.id || "";
+  $("#runner").value = state.runnerId;
+  nav();
 }
-async function back() {
-  const prior = history.pop();
-  if (!prior) return;
-  if (prior.cwd) await navigate(prior.cwd, false);
-  if (prior.path)
-    await open({ path: prior.path, name: basename(prior.path) }, false);
-  renderChrome();
-}
-async function up() {
-  if (state.open) {
-    ++openSeq;
-    state.open = null;
-    show(state.cwd ? "explorer_list" : "empty_view");
-    return;
-  }
-  const parent = state.parent || parentPath(state.cwd);
-  if (parent) await navigate(parent);
-}
-function crumbsFor(path) {
-  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
-  return parts.map((label, i) => ({
-    label: i === 0 && label.endsWith(":") ? label + "\\" : label,
-    path: parts.slice(0, i + 1).join("\\") + (i === 0 ? "\\" : ""),
-  }));
-}
-function renderChrome() {
-  const crumbs = document.getElementById("breadcrumbs");
-  crumbs.replaceChildren();
-  const segments = state.breadcrumbs || crumbsFor(state.cwd);
-  segments.forEach((s, i) => {
-    if (i) crumbs.append(el("span", "crumb-sep", "›"));
-    const b = button(s.label, () => run(() => navigate(s.path)));
-    b.title = s.path;
-    crumbs.append(b);
-  });
-  if (state.open) {
-    crumbs.append(
-      el("span", "crumb-sep", "›"),
-      el("span", "mono", state.open.name),
-    );
-  }
-  const switches = document.getElementById("view-switch");
-  switches.replaceChildren();
-  if (state.open) {
-    const kind = category(state.open);
-    const main =
-      kind === "archive"
-        ? ["Archive", "archive_view"]
-        : kind === "texture"
-          ? ["Textures", "texture_view"]
-          : kind === "model"
-            ? ["3D Model", "model_view"]
-            : state.open.textPreview !== null &&
-                state.open.textPreview !== undefined
-              ? ["Text", "document_view"]
-              : null;
-    if (main) {
-      const b = button(main[0], () =>
-        show(main[1], main[0] === "Text" ? "text" : undefined),
-      );
-      b.classList.toggle(
-        "active",
-        state.viewer === main[1] &&
-          !(main[0] === "Text" && current?.mode === "hex"),
-      );
-      switches.append(b);
-    }
-    const hex = button("Hex", () => show("document_view", "hex"));
-    hex.classList.toggle(
-      "active",
-      state.viewer === "document_view" &&
-        !(main?.[0] === "Text" && current?.mode === "text"),
-    );
-    switches.append(hex);
-  }
-  document.getElementById("back").disabled = !history.length;
-  document.getElementById("up").disabled = !state.open && !state.cwd;
-}
-const palette = createPalette([
-  { label: "Open Folder", run: ctx.pickFolder },
-  { label: "Open 3D Model", run: ctx.pickModel },
-  { label: "Go Up", hint: "Backspace", run: () => run(up) },
-  { label: "Toggle Console", run: consoleUI.toggle },
-  { label: "Toggle Theme", run: theme },
-  { label: "Ping DevBridge", run: () => run(() => ping()) },
-  { label: "Focus Search", hint: "Ctrl+F", run: explorer.focus },
-]);
-document.getElementById("open-folder").onclick = ctx.pickFolder;
-document.getElementById("open-model").onclick = ctx.pickModel;
-document.getElementById("back").onclick = () => run(back);
-document.getElementById("up").onclick = () => run(up);
-document.getElementById("theme").onclick = theme;
-document.getElementById("bridge").onclick = () => run(() => ping(true));
-document.addEventListener("keydown", (e) => {
-  if (e.ctrlKey && e.key.toLowerCase() === "k") {
-    e.preventDefault();
-    palette.open();
-    return;
-  }
-  if (!document.getElementById("palette").hidden) return;
-  if (e.ctrlKey && e.key.toLowerCase() === "f") {
-    e.preventDefault();
-    explorer.focus();
-    return;
-  }
-  if (["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
-  if (state.viewer === "model_view" && e.target.id === "gl") return;
-  if (e.key === "Backspace") {
-    e.preventDefault();
-    run(up);
-  }
-  if (state.viewer === "explorer_list" && !e.target.closest?.("button,tr")) {
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      e.preventDefault();
-      explorer.move(e.key === "ArrowDown" ? 1 : -1);
-    }
-    if (e.key === "Enter" && state.selected) {
-      e.preventDefault();
-      ctx.open(state.selected);
-    }
-  }
-});
-stage.addEventListener("dragover", (e) => e.preventDefault());
-stage.addEventListener("drop", (e) => {
-  e.preventDefault();
-  const file = e.dataTransfer?.files?.[0];
-  if (file?.path && /\.(glb|obj|zdr|zdd|zft)$/i.test(file.path))
-    ctx.open({ path: file.path, name: file.name, kind: "model" });
-  else if (file && preview)
+async function show(view = "home", options = {}) {
+  const id = ++navigation;
+  current?.dispose();
+  current = null;
+  $("#stage").replaceChildren();
+  inspect(null);
+  state.view = view;
+  nav();
+  const ctx = {
+    state,
+    invoke,
+    run,
+    log,
+    toast,
+    inspect,
+    show,
+    runner,
+    refreshStaged,
+    pickModel,
+    pickFolder,
+    stage: $("#stage"),
+    preview,
+    updateCounts: () => nav(),
+  };
+  const life = ({ home, models, textures, archives, staged }[view] || home)(
+    ctx,
+    options,
+  );
+  current = life;
+  window.__VISE_STUDIO__.current = life;
+  await life.ready;
+  if (id === navigation)
     log(
-      "Browser preview cannot resolve a native filesystem path. Use Open Model in the desktop app.",
+      preview
+        ? "Browser preview \u00b7 Synthetic assets \u00b7 " +
+            destinations.find((d) => d[0] === view)?.[1]
+        : "Ready \u00b7 " + destinations.find((d) => d[0] === view)?.[1],
     );
-});
-listenForModelDrop((path) =>
-  ctx.open({ path, name: basename(path), kind: "model" }),
-)
-  .then((dispose) =>
-    window.addEventListener("pagehide", dispose, { once: true }),
-  )
-  .catch((e) => log(`File drop: ${e.message || e}`));
-export const studio = {
-  state,
-  open: (entry) =>
-    open(
-      typeof entry === "string"
-        ? { path: entry, name: basename(entry) }
-        : entry,
-    ),
-  navigate,
-  switchView: show,
-  back,
-  up,
-  palette,
-  console: consoleUI,
-  get current() {
-    return current;
-  },
-};
-window.__VISE_STUDIO__ = studio;
-export const ready = (async () => {
-  inspector();
-  explorer.update(state);
-  show("empty_view");
-  document.getElementById("preview-label").hidden = !preview;
-  try {
-    const saved = window.localStorage?.getItem("vise-studio-theme");
-    if (saved === "midnight") {
-      document.documentElement.dataset.theme = saved;
-      document.getElementById("theme").textContent = "Vice Dusk";
-    }
-  } catch {}
-  try {
-    const b = await invoke("studio_bootstrap");
-    state.quickPlaces = b.quickPlaces || [];
-    state.gameDir =
-      b.gameDir || b.runners?.find((r) => r.gameDir)?.gameDir || null;
-    state.demo = !!b.demo;
-    document.getElementById("build").textContent = b.build || "1.0.2.1";
-    const runners = b.runners || [],
-      select = document.getElementById("runner");
-    select.replaceChildren();
-    select.hidden = !runners.length;
-    document.querySelector(".runner-label").hidden = !runners.length;
-    runners.forEach((r, i) => {
-      const label = r.label || r.runnerId || "Runner";
-      const version =
-        r.version && !label.includes(r.version) ? ` ${r.version}` : "";
-      const o = el("option", "", `${label}${version} · …${r.path.slice(-28)}`);
-      o.value = String(i);
-      o.title = r.path;
-      select.append(o);
-    });
-    state.runner = runners[0] || null;
-    select.onchange = () => {
-      state.runner = runners[Number(select.value)];
-      run(() => navigate(state.runner.gameDir || state.runner.path));
-    };
-    const path = b.defaultRoot || state.gameDir || state.runner?.path;
-    if (path) await navigate(path, false);
-    else
-      log(
-        preview
-          ? "Ready · Browser preview · Open Folder loads synthetic sample data"
-          : "Ready · Open a GTA VI folder to begin",
-      );
-    explorer.update(state);
-    run(() => ping(false, true));
-  } catch (e) {
-    state.error = String(e.message || e);
-    show("empty_view");
-    log(state.error);
+}
+function palette(open) {
+  $("#palette").hidden = !open;
+  if (open) {
+    $("#palette input").value = "";
+    renderCommands("");
+    $("#palette input").focus();
   }
-})();
+}
+function renderCommands(q) {
+  $("#palette-results").replaceChildren();
+  for (const [id, label] of destinations.filter((d) =>
+    d[1].toLowerCase().includes(q.toLowerCase()),
+  ))
+    $("#palette-results").append(
+      button(
+        label,
+        () => {
+          palette(false);
+          show(id);
+        },
+        "palette-command",
+      ),
+    );
+}
+$("#palette input").oninput = (e) => renderCommands(e.target.value);
+$("#palette-close").onclick = () => palette(false);
+$("#commands").onclick = () => palette(true);
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    palette($("#palette").hidden);
+  }
+  if (e.key === "Escape") palette(false);
+});
+$("#console-toggle").onclick = () =>
+  ($("#console").hidden = !$("#console").hidden);
+$("#runner-mods").onclick = () => show("staged", { installed: true });
+$("#theme").onclick = () => {
+  const on = document.documentElement.dataset.theme !== "midnight";
+  document.documentElement.dataset.theme = on ? "midnight" : "vice-dusk";
+  $("#theme").setAttribute("aria-pressed", String(on));
+};
+$("#runner").onchange = () => {
+  state.runnerId = $("#runner").value;
+  localStorage.setItem("vise.runner", state.runnerId);
+  show(state.view);
+};
+window.__VISE_STUDIO__ = { state, show, current: null, refreshStaged };
+await show("home");
+try {
+  await bootstrap(await invoke("studio_bootstrap"));
+} catch (e) {
+  await bootstrap({});
+  toast(String(e.message || e));
+}
+try {
+  await refreshStaged();
+} catch (e) {
+  log(String(e.message || e));
+}
+state.booting = false;
+await show(state.view);
+invoke("devbridge_ping")
+  .then((s) => {
+    $("#bridge").textContent =
+      "DevBridge \u00b7 " +
+      (s.connected || s.live || s.status === "live" ? "Live" : "Offline");
+  })
+  .catch(() => {});

@@ -64,6 +64,14 @@ pub struct BootstrapResponse {
     pub game_dir: Option<String>,
     pub default_root: Option<String>,
     pub quick_places: Vec<QuickPlace>,
+    pub exe_found: bool,
+    pub rpf_unlocked: bool,
+    pub rpf_status: String,
+    pub rpf_count: usize,
+    pub ttpf_count: usize,
+    pub featured_models: Vec<crate::v3::FeaturedModel>,
+    pub ttpf_pools: Vec<crate::v3::TtpfPoolDto>,
+    pub rpf_archives: Vec<crate::v3::RpfArchiveDto>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -254,7 +262,7 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
     }
 }
 
-fn canonical_path(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn canonical_path(path: &Path) -> Result<PathBuf, String> {
     let canon = fs::canonicalize(path).map_err(|err| format!("{}: {err}", path.display()))?;
     Ok(strip_verbatim(canon))
 }
@@ -338,8 +346,7 @@ fn prefer_build(candidates: impl IntoIterator<Item = String>) -> Option<String> 
         .or_else(|| items.into_iter().next())
 }
 
-#[tauri::command]
-pub fn studio_bootstrap() -> BootstrapResponse {
+pub(crate) fn bootstrap_base(game_override: Option<String>) -> BootstrapResponse {
     let detected = detect_runners();
     let mut game_candidates = Vec::new();
     for runner in &detected {
@@ -354,6 +361,11 @@ pub fn studio_bootstrap() -> BootstrapResponse {
     }
     if let Some(dir) = manager_game_dir() {
         game_candidates.push(dir);
+    }
+    if let Some(dir) = game_override.and_then(|p| existing_dir(&p)) {
+        game_candidates.insert(0, dir);
+    } else if let Some(hint) = crate::v3::hint_game() {
+        game_candidates.push(display_path(&hint));
     }
     let game_dir = prefer_build(game_candidates);
 
@@ -409,13 +421,49 @@ pub fn studio_bootstrap() -> BootstrapResponse {
     }
 
     BootstrapResponse {
-        version: "0.2.0".into(),
+        version: "0.3.0".into(),
         build: GAME_BUILD.into(),
         runners,
         game_dir,
         default_root,
         quick_places,
+        exe_found: false,
+        rpf_unlocked: false,
+        rpf_status: String::new(),
+        rpf_count: 0,
+        ttpf_count: 0,
+        featured_models: Vec::new(),
+        ttpf_pools: Vec::new(),
+        rpf_archives: Vec::new(),
     }
+}
+
+pub fn studio_bootstrap_owned(state: &crate::state::StudioState) -> BootstrapResponse {
+    let over = state.game_override.lock().ok().and_then(|g| g.as_ref().map(|p| display_path(p)));
+    let mut boot = bootstrap_base(over);
+    if let Some(dir) = boot.game_dir.clone() {
+        let extra = crate::v3::extras(state, Some(Path::new(&dir)));
+        boot.exe_found = extra.exe_found;
+        boot.rpf_unlocked = extra.rpf_unlocked;
+        boot.rpf_status = extra.rpf_status;
+        boot.rpf_count = extra.rpf_count;
+        boot.ttpf_count = extra.ttpf_count;
+        boot.featured_models = extra.featured_models;
+        boot.ttpf_pools = extra.ttpf_pools;
+        boot.rpf_archives = extra.rpf_archives;
+    }
+    boot
+}
+
+#[tauri::command]
+pub fn studio_bootstrap(state: tauri::State<'_, crate::state::StudioState>) -> BootstrapResponse {
+    studio_bootstrap_owned(&state)
+}
+
+#[tauri::command]
+pub fn set_game_folder(path: String, state: tauri::State<'_, crate::state::StudioState>) -> Result<BootstrapResponse, String> {
+    crate::v3::set_game_dir(&state, Path::new(&path))?;
+    Ok(studio_bootstrap(state))
 }
 
 fn breadcrumbs(path: &Path) -> Vec<Crumb> {
@@ -655,7 +703,7 @@ fn dxgi_label(format: u32) -> String {
     }
 }
 
-fn parse_format(name: &str) -> Result<u32, String> {
+pub(crate) fn parse_format(name: &str) -> Result<u32, String> {
     match name.trim().to_ascii_uppercase().as_str() {
         "BC1" | "BC1_UNORM" => Ok(BC1_UNORM),
         "BC1_UNORM_SRGB" => Ok(BC1_UNORM_SRGB),
@@ -669,7 +717,7 @@ fn parse_format(name: &str) -> Result<u32, String> {
     }
 }
 
-fn parse_key_hex(raw: &str) -> Result<u64, String> {
+pub(crate) fn parse_key_hex(raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
     let hex = trimmed
         .strip_prefix("0x")
@@ -1040,7 +1088,7 @@ pub fn list_ttpf_entries(
     })
 }
 
-pub fn pack_vimg1(width: u32, height: u32, mip_level: u32, mip_count: u32, format: &str, rgba: &[u8]) -> Vec<u8> {
+pub(crate) fn pack_vimg1(width: u32, height: u32, mip_level: u32, mip_count: u32, format: &str, rgba: &[u8]) -> Vec<u8> {
     let name = format.as_bytes();
     let mut out = Vec::with_capacity(28 + name.len() + rgba.len());
     out.extend_from_slice(b"VIMG");
@@ -1106,7 +1154,7 @@ pub fn load_image_vimg1(path: String) -> Result<tauri::ipc::Response, String> {
     Ok(tauri::ipc::Response::new(pack_vimg1(width, height, 0, 1, &format, &rgba)))
 }
 
-fn save_dialog(title: &str, file_name: &str, filter_name: &str, ext: &str) -> Option<PathBuf> {
+pub(crate) fn save_dialog(title: &str, file_name: &str, filter_name: &str, ext: &str) -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title(title)
         .set_file_name(file_name)
@@ -1341,7 +1389,8 @@ pub fn devbridge_reload() -> Result<String, String> {
 pub fn run_self_test() -> Result<String, String> {
     let mut lines = Vec::new();
 
-    let boot = studio_bootstrap();
+    let state = crate::state::StudioState::new();
+    let boot = studio_bootstrap_owned(&state);
     lines.push(format!(
         "studio_bootstrap runners={} gameDir={} defaultRoot={}",
         boot.runners.len(),
@@ -1449,6 +1498,14 @@ pub fn run_self_test() -> Result<String, String> {
     lines.push(format!("vise.mod.json ZIP OK ({} bytes)", zip.len()));
     let _ = fs::remove_file(&out);
 
+    if let Err(err) = crate::v3::append_real_tests(&mut lines, &state) {
+        lines.push(format!("REAL FILE FAILURE: {err}"));
+        return Err(lines.join("\n"));
+    }
+    lines.push(format!(
+        "bootstrap rpfUnlocked={} rpfCount={} ttpfCount={} featured={}",
+        boot.rpf_unlocked, boot.rpf_count, boot.ttpf_count, boot.featured_models.len()
+    ));
     lines.push("self-test OK".into());
     Ok(lines.join("\n"))
 }
