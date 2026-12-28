@@ -1,15 +1,20 @@
 //! Clean-room MIT reader and writer for VISE texture pools.
 //!
 //! RDS5/ETPF directories, Gfx10 64 KiB (and 4 KiB) tiling, BC1/BC3/BC5/BC7,
-//! and DGTX v2 `.dgtex` files. BCPack chunks are reported as
-//! [`StudioErrorKind::UnsupportedCompression`](vise_studio_api::StudioErrorKind::UnsupportedCompression);
-//! this crate does not ship a BCPack decoder.
+//! and DGTX v2 `.dgtex` files. [`TtpfPool`] reads a real RDS5 file without
+//! loading it, and decodes stored, zlib and Xbox Series BCPack chunks.
+//! [`decompress_chunk`] still reports BCPack as unsupported so older callers
+//! keep their existing error.
 
 mod bc;
+mod bcpack;
 mod dgtex;
+mod pool;
 mod rds5;
 mod swizzle;
 mod zlib;
+
+pub use pool::{DecodedRgba, TtpfError, TtpfPool, TtpfPoolInfo, TtpfTextureEntry};
 
 pub use bc::{
     decode_bc_to_rgba, decode_bc1_block, decode_bc3_block, decode_bc5_block, decode_bc7_block, encode_bc1,

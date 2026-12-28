@@ -7,9 +7,20 @@
 
 mod carve;
 mod header;
+mod scan;
+mod toc;
 
 pub use carve::carve_magics;
-pub use header::{parse_header, NoKey, TocKeySource, MAGIC, PREFIX_LEN};
+pub use header::{
+    parse_header, parse_rpf9_header, platform_label, NestedRpf9, Rpf9Header, Rpf9Report, MAGIC,
+    MAGIC_U32, PREFIX_LEN, TOC_OFFSET,
+};
+pub use scan::{read_hex_preview, report_file, scan_nested_rpf9};
+pub use toc::{
+    chunk_desc, entries_to_assets, nested_header, parse_plain, parse_toc, read_plain, ChunkDesc,
+    CipherDesc, NoKey, TocEntry, TocKeySource, COL_CHUNKS, COL_CIPHER, COL_DIGEST, COL_HASH32,
+    COL_LOC, COL_LOC_ALT, COL_LOC_RSC, COL_NAME,
+};
 pub use vise_studio_api::{AssetEntry, AssetKind, CarvedChunk, Rpf9HeaderInfo, StudioError, StudioResult};
 
 pub use vise_hash;

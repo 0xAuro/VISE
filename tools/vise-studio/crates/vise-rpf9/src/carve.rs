@@ -3,7 +3,7 @@
 use vise_inflate::inflate_zlib;
 use vise_studio_api::{AssetKind, CarvedChunk};
 
-use crate::header::payload_start_of;
+use crate::header::toc_size_of;
 
 struct Needle {
     bytes: &'static [u8],
@@ -23,7 +23,7 @@ const NEEDLES: &[Needle] = &[
 
 /// Scan the payload for container magics.
 ///
-/// When `bytes` is an RPF9 archive the scan starts at `payload_start`. Otherwise
+/// When `bytes` is an RPF9 archive the scan starts at `toc_size` (`+0x04`). Otherwise
 /// the whole buffer is scanned. Hits are ordered by offset. `size` is the run
 /// until the next hit, or a tighter RSC8 page length when that header fits.
 /// A complete zlib member (`78 DA`) also fills `uncompressed_size`.
@@ -31,7 +31,7 @@ pub fn carve_magics(bytes: &[u8], max_hits: usize) -> Vec<CarvedChunk> {
     if max_hits == 0 || bytes.is_empty() {
         return Vec::new();
     }
-    let start = payload_start_of(bytes).unwrap_or(0);
+    let start = toc_size_of(bytes).unwrap_or(0);
     if start >= bytes.len() {
         return Vec::new();
     }
