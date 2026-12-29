@@ -6,6 +6,7 @@
 #include "pool_match.hpp"
 #include "residency.hpp"
 #include "runner_files.hpp"
+#include "native_file_bridge.hpp"
 #include "start_gate.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -116,6 +117,16 @@ std::vector<std::unique_ptr<FilePool>> g_file_pools;
 // Those of an earlier start() that a thread of the runner was still reading: kept.
 std::vector<std::unique_ptr<FilePool>> g_file_pools_in_use;
 std::atomic<bool> g_by_files{false};
+const NativeFileBridge* g_native_bridge = nullptr;
+
+bool file_hooks_idle() noexcept {
+    return g_native_bridge ? g_native_bridge->idle() : runner_files::idle();
+}
+
+void remove_file_hooks() noexcept {
+    if (g_native_bridge) g_native_bridge->remove();
+    else runner_files::remove();
+}
 std::uintptr_t g_game = 0;
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_early_active{false};
@@ -1017,7 +1028,7 @@ void log_runner_line(const char* line) noexcept {
 
 void drop_file_pools() {
     const std::unique_lock lock(g_file_pools_mx);
-    if (!g_file_pools.empty() && !runner_files::idle()) {
+    if (!g_file_pools.empty() && !file_hooks_idle()) {
         for (auto& pool : g_file_pools) {
             g_file_pools_in_use.push_back(std::move(pool));
         }
@@ -1027,6 +1038,16 @@ void drop_file_pools() {
 
 // Whether the runner reads the pools itself and its file calls lead here now.
 bool hook_runner_files() {
+    if (const auto* bridge = find_native_file_bridge()) {
+        if (!bridge->bind(&file_view_of, &log_runner_line)) {
+            log_line("native file bridge could not bind texture views");
+            return false;
+        }
+        g_native_bridge = bridge;
+        g_by_files.store(true, std::memory_order_release);
+        log_line("native file bridge active; early pool opens wait for texture views");
+        return true;
+    }
     const HMODULE runner = runner_files::find_runner();
     if (runner == nullptr) {
         return false;
@@ -1166,7 +1187,7 @@ void worker() {
             return;  // stop() opened the gate: the texture files may still be read in
         }
         if (g_file_pools.empty()) {
-            runner_files::remove();
+            remove_file_hooks();
         }
         return;
     }
@@ -1697,12 +1718,14 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
         if (!target.available || target.build != "1.0.2.1" ||
             target.image_size < kExpectedImageSize || target.timestamp != kExpectedTimestamp ||
             target.base == 0 || !has_any_dgtex_candidate(base_dir)) {
+            if (const auto* bridge = find_native_file_bridge()) (void)bridge->bind(nullptr, nullptr);
             return;  // Let vise_plugin_init run normal standby/diagnostics logging.
         }
         std::string tried;
         const auto game_root = vise::launcher::find_game_root(
             base_dir, exe_path().parent_path(), has_game_data, tried);
         if (!has_game_data(game_root)) {
+            if (const auto* bridge = find_native_file_bridge()) (void)bridge->bind(nullptr, nullptr);
             return;  // Let vise_plugin_init report the missing game folder cleanly.
         }
         g_ready.close();
@@ -1773,12 +1796,14 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
     }
     log_line(std::string("vise-textures 0.1.0 loaded (GTA VI 1.0.2.1 / VISE)"));
     if (!target.available) {
+        if (const auto* bridge = find_native_file_bridge()) (void)bridge->bind(nullptr, nullptr);
         log_line("no matched game image from VISE; standby (nothing hooked)");
         return;
     }
     // Empty installs never inspect game data, touch DirectStorage, or launch a worker.
     const auto paths = find_dgtex(base_dir);
     if (paths.empty()) {
+        if (const auto* bridge = find_native_file_bridge()) (void)bridge->bind(nullptr, nullptr);
         return;
     }
     if (target.build != "1.0.2.1" || target.image_size < kExpectedImageSize ||
@@ -1814,7 +1839,7 @@ void start(const std::filesystem::path& base_dir, const TargetImage& target, boo
         if (!g_pools.empty() || !g_file_pools.empty()) {
             start_worker();  // The files could not be opened for the first look, but could be read now
         } else {
-            runner_files::remove();
+            remove_file_hooks();
         }
     }
 }
@@ -1902,7 +1927,7 @@ void stop() {
         });
         g_set_owner = 0;
     }
-    runner_files::remove();
+    remove_file_hooks();
     g_by_files.store(false, std::memory_order_release);
     remove_ds_hooks();
     // Wait briefly for any game thread already inside a DirectStorage detour to exit cleanly.

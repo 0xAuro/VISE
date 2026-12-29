@@ -338,8 +338,8 @@ bool take(Import& import, const Import& found, std::atomic<Fn>& target, void* fu
 }  // namespace
 
 HMODULE find_runner() noexcept {
-    // Anachronic's module, and that of Tequila's native version.
-    for (const wchar_t* const name : {L"hustler_game.dll", L"tequila_native.dll"}) {
+    for (const wchar_t* const name : {L"hustler_game.dll", L"tequila_native.dll",
+                                     L"darner_native.dll", L"suspect_native.dll"}) {
         if (const HMODULE module = GetModuleHandleW(name)) {
             return module;
         }
@@ -352,6 +352,7 @@ std::string install(HMODULE runner, ViewOf view_of, Log log) {
         return "no runner module";
     }
     if (g_installed.load(std::memory_order_acquire)) {
+        g_log.store(log, std::memory_order_release);
         return {};
     }
     Import create;
