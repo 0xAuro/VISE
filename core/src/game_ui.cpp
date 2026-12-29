@@ -573,7 +573,6 @@ constexpr uint32_t pause_focus_gained_rva = 0x6317300u;
 constexpr uint32_t pause_focus_lost_rva = 0x6317340u;
 constexpr uint32_t pause_event_a_rva = 0x6318160u;
 constexpr uint32_t settings_section_title_hash = text_fixed_settings_hash;
-constexpr uint32_t settings_display_tab = 0x8CB118F1u;
 constexpr uint32_t settings_visual_effects_section = 0x96851F91u;
 constexpr uint32_t settings_switch_row_vtable_rva = 0x61CAE80u;
 constexpr uint32_t settings_int_row_vtable_rva = 0x61CACA0u;
