@@ -667,6 +667,14 @@ bool patch_slot(void** slot, void* fn) {
     return ok;
 }
 
+// Another hook can put itself in front of a DirectStorage slot after us and keep
+// calling on to us, so this module stays mapped once a slot points at it.
+void pin_self() noexcept {
+    HMODULE self = nullptr;
+    (void)GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                             reinterpret_cast<LPCWSTR>(&pin_self), &self);
+}
+
 // Larp More Better 0.9.1+ (larp_hal.dll) verifies every HAL IAT slot against its own
 // exports during startup and aborts on any mismatch ("incorrect HAL IAT target for
 // DStorageGetFactory"). Leave the IAT untouched and hook the COM factory directly instead.
@@ -700,6 +708,7 @@ bool hook_queue_vtable_locked(void** qm) {
         g_queue_hooks[count] = {};
         return false;
     }
+    pin_self();
     return true;
 }
 
@@ -763,6 +772,7 @@ std::string hook_factory_object_locked(void* factory, bool probe_queue) {
         }
         g_open_file_slot = &fm[kOpenFileSlot];
     }
+    pin_self();
     g_factory_hooked.store(true, std::memory_order_release);
     return {};
 }
@@ -962,9 +972,10 @@ void remove_ds_hooks() {
             *g_queue_hooks[i].slot == reinterpret_cast<void*>(&ds_enqueue)) {
             patch_slot(g_queue_hooks[i].slot, reinterpret_cast<void*>(g_queue_hooks[i].original));
         }
-        g_queue_hooks[i] = {};
     }
-    g_queue_hook_count.store(0u, std::memory_order_release);
+    // The entries stay. A slot another hook (vise-vfs' byte ranges) took after us still
+    // calls ds_enqueue, which passes on to the original it finds here; so does a call
+    // that loaded ds_enqueue before the restore.
     if (g_open_file_slot != nullptr && readable_ptr(g_open_file_slot, sizeof(void*), false) &&
         *g_open_file_slot == reinterpret_cast<void*>(&ds_open_file)) {
         patch_slot(g_open_file_slot, reinterpret_cast<void*>(g_open_file.load(std::memory_order_acquire)));

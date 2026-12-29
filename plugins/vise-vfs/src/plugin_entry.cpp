@@ -1,6 +1,8 @@
 #include "../../scarlett_image.hpp"
 #include "attach_retry.hpp"
+#include "byte_ranges.hpp"
 #include "fidevice_hook.hpp"
+#include "range_reads.hpp"
 #include "runtime_shutdown.hpp"
 #include "stream_hook.hpp"
 #include "stream_index.hpp"
@@ -49,6 +51,7 @@ extern "C" VISE_PLUGIN_EXPORT const vise_vfs_anim_catalog_v1* VISE_CALL vise_vfs
 #  endif
 #  include <Windows.h>
 #  include "native_probe_1021.hpp"
+#  include "../../runner_paths.hpp"
 #  include <fstream>
 #endif
 
@@ -255,6 +258,11 @@ struct VfsRuntime {
     std::filesystem::path packages_dir;
     std::vector<std::filesystem::path> pkg_stream_roots{};
     std::vector<vise_vfs::xml_presets::PresetRoot> pkg_patch_roots{};
+    // Byte-range overrides (packages/<id>/ranges/). Title thread only.
+    std::filesystem::path title_root{};
+    std::shared_ptr<const vise_vfs::byte_ranges::Snapshot> ranges{};
+    std::string last_range_hooks{};
+    uint32_t range_hook_tries = 0u;
     vise_vfs::VfsConfig config{};
     vise_vfs::VfsIndex index{};
     vise_vfs::XmlPatchStore patch_store{};
@@ -734,6 +742,17 @@ void log_status_snapshot(VfsRuntime& rt) {
                   static_cast<unsigned long long>(stream_cnt.late_replacements),
                   static_cast<unsigned long long>(stream_cnt.skipped_loaded));
     log_msg(rt.host, VISE_LOG_INFO, buf);
+    if (rt.ranges && !rt.ranges->empty()) {
+        const auto rs = vise_vfs::range_reads::stats();
+        std::snprintf(buf, sizeof(buf),
+                      "[vise-vfs] status: byte ranges files=%zu file_hooks=%s ds_hooks=%s file_reads=%llu "
+                      "ds_reads=%llu ds_bytes=%llu",
+                      rt.ranges->files.size(), vise_vfs::range_reads::file_hooks_installed() ? "on" : "off",
+                      vise_vfs::range_reads::ds_hooks_installed() ? "on" : "off",
+                      static_cast<unsigned long long>(rs.file_reads), static_cast<unsigned long long>(rs.ds_reads),
+                      static_cast<unsigned long long>(rs.ds_bytes));
+        log_msg(rt.host, VISE_LOG_INFO, buf);
+    }
 }
 
 void log_patch_scan(VfsRuntime& rt, const vise_vfs::PatchScanStats& st) {
@@ -758,6 +777,7 @@ struct PackageVfsRoots {
     std::vector<std::filesystem::path> overrides;
     std::vector<std::filesystem::path> stream;
     std::vector<vise_vfs::xml_presets::PresetRoot> patches;
+    std::vector<vise_vfs::byte_ranges::PackageRanges> ranges;
 };
 
 PackageVfsRoots collect_package_vfs_roots(VfsRuntime& rt) {
@@ -784,8 +804,107 @@ PackageVfsRoots collect_package_vfs_roots(VfsRuntime& rt) {
             roots.patches.push_back(vise_vfs::xml_presets::PresetRoot{
                 "@pkg/" + entry.id + "/patches", std::move(dir)});
         }
+        if (auto dir = vise::mod_package::package_subdir_if_valid(entry, "ranges"); !dir.empty()) {
+            roots.ranges.push_back(vise_vfs::byte_ranges::PackageRanges{entry.id, std::move(dir)});
+        }
     }
     return roots;
+}
+
+void on_range_log(const char* line, void* user) noexcept {
+    auto* rt = static_cast<VfsRuntime*>(user);
+    if (rt == nullptr || line == nullptr) {
+        return;
+    }
+    try {
+        log_hook_event(*rt, VISE_LOG_INFO, line);
+    } catch (...) {
+    }
+}
+
+// The folder the title's files are in, found as vise-textures finds it.
+std::filesystem::path find_title_root(VfsRuntime& rt) {
+#ifdef _WIN32
+    const auto has_title_data = [](const std::filesystem::path& folder) {
+        std::error_code ec;
+        return folder.is_absolute() && std::filesystem::is_directory(folder / "data" / "ttdb", ec);
+    };
+    wchar_t exe[MAX_PATH * 4u]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+    const std::filesystem::path exe_dir =
+        (len == 0u || len >= std::size(exe)) ? std::filesystem::path{} : std::filesystem::path(exe).parent_path();
+    std::string tried;
+    std::filesystem::path root = vise::launcher::find_game_root(rt.base_dir, exe_dir, has_title_data, tried);
+    if (!has_title_data(root)) {
+        log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] byte ranges: game folder not found; tried" + tried);
+        return {};
+    }
+    return root;
+#else
+    (void)rt;
+    return {};
+#endif
+}
+
+// Hooks the title's file reads and DirectStorage once ranges are loaded. Logs only
+// when the outcome changes; retried from the tick while the image is not matched.
+void install_range_hooks(VfsRuntime& rt) {
+    namespace rr = vise_vfs::range_reads;
+    if (!rt.ranges || rt.ranges->empty() || (rr::file_hooks_installed() && rr::ds_hooks_installed())) {
+        return;
+    }
+    const uintptr_t base = title_base(rt);
+    std::string files = rr::file_hooks_installed() ? std::string{} : rr::install_file_hooks(base);
+    std::string ds = rr::ds_hooks_installed() ? std::string{} : rr::install_ds_hooks(base);
+    const std::string outcome =
+        std::string("file reads ") + (rr::file_hooks_installed() ? "hooked" : "not hooked") +
+        (files.empty() ? "" : " (" + files + ")") + ", DirectStorage " +
+        (rr::ds_hooks_installed() ? "hooked" : "not hooked") + (ds.empty() ? "" : " (" + ds + ")");
+    if (outcome != rt.last_range_hooks) {
+        rt.last_range_hooks = outcome;
+        const bool all = rr::file_hooks_installed() && rr::ds_hooks_installed();
+        log_msg(rt.host, all ? VISE_LOG_INFO : VISE_LOG_WARN, "[vise-vfs] byte ranges: " + outcome);
+    }
+}
+
+void scan_byte_ranges(VfsRuntime& rt, const std::vector<vise_vfs::byte_ranges::PackageRanges>& roots,
+                      const char* label) {
+    namespace br = vise_vfs::byte_ranges;
+    if (!rt.config.enable_byte_ranges || roots.empty()) {
+        const bool had = rt.ranges && !rt.ranges->empty();
+        rt.ranges.reset();
+        vise_vfs::range_reads::set_ranges(nullptr);
+        if (had) {
+            log_msg(rt.host, VISE_LOG_INFO, std::string("[vise-vfs] byte ranges (") + label + "): none active");
+        }
+        return;
+    }
+    if (rt.title_root.empty()) {
+        rt.title_root = find_title_root(rt);
+    }
+    br::LoadReport report;
+    std::shared_ptr<const br::Snapshot> snap;
+    try {
+        snap = br::load(roots, rt.title_root, report, {rt.mods_dir, rt.packages_dir});
+    } catch (const std::exception& ex) {
+        // Keep the ranges that were active; the rest of vise-vfs carries on.
+        log_msg(rt.host, VISE_LOG_WARN, std::string("[vise-vfs] byte ranges (") + label +
+                                            "): loading failed (" + ex.what() + "); ranges unchanged");
+        return;
+    }
+    const bool problems = report.skipped > 0u || report.bad_manifests > 0u;
+    log_msg(rt.host, problems ? VISE_LOG_WARN : VISE_LOG_INFO, br::format_summary(report, label));
+    for (const std::string& message : report.messages) {
+        log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] byte ranges: " + message);
+    }
+    if (report.dropped_messages > 0u) {
+        log_msg(rt.host, VISE_LOG_WARN,
+                "[vise-vfs] byte ranges: " + std::to_string(report.dropped_messages) + " more line(s) not shown");
+    }
+    rt.ranges = std::move(snap);
+    vise_vfs::range_reads::set_ranges(rt.ranges);
+    rt.range_hook_tries = 0u;
+    install_range_hooks(rt);
 }
 
 void scan_xml_patches(VfsRuntime& rt,
@@ -1531,6 +1650,12 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
         }
     }
 
+    if (rt->ranges && !rt->ranges->empty() && (tick % 60u) == 0u && rt->range_hook_tries < 30u &&
+        !(vise_vfs::range_reads::file_hooks_installed() && vise_vfs::range_reads::ds_hooks_installed())) {
+        ++rt->range_hook_tries;
+        install_range_hooks(*rt);
+    }
+
     if (!rt->menu_ext && rt->menu_retry.due(tick)) {
         try_attach_vise_menu(*rt);
         if (!rt->menu_ext && rt->menu_retry.failed(tick)) {
@@ -1552,6 +1677,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides, pkg_roots.overrides);
         format_scan_summary(*rt, st, "hot-rescan");
         scan_xml_patches(*rt, rt->pkg_patch_roots);
+        scan_byte_ranges(*rt, pkg_roots.ranges, "hot-rescan");
         register_preset_menu_toggles(*rt);
         if (device_hook_wanted(*rt) && !rt->hook.installed() &&
             !rt->hook_permanently_failed.load(std::memory_order_acquire) &&
@@ -1661,6 +1787,7 @@ bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
             } catch (...) {
             }
         }
+        const bool ranges_drained = vise_vfs::range_reads::remove();
         const bool stream_drained = runtime.stream_hook.uninstall();
         const bool device_drained = runtime.hook.uninstall();
         if (runtime.config.log_meta_paths) {
@@ -1669,7 +1796,10 @@ bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
             } catch (...) {
             }
         }
-        return stream_drained && device_drained;
+        if (ranges_drained) {
+            vise_vfs::range_reads::set_log(nullptr, nullptr);
+        }
+        return ranges_drained && stream_drained && device_drained;
     });
 }
 
@@ -1733,6 +1863,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             rt->mods_dir, rt->config.max_files, rt->config.allow_rpf_overrides, pkg_roots.overrides);
         format_scan_summary(*rt, scan_stats, "initial scan");
         scan_xml_patches(*rt, rt->pkg_patch_roots);
+        vise_vfs::range_reads::set_log(&on_range_log, rt.get());
+        scan_byte_ranges(*rt, pkg_roots.ranges, "initial scan");
 
         const auto stream_stats = rt->stream_index.scan(
             rt->stream_dir, rt->config.max_files, rt->pkg_stream_roots);
