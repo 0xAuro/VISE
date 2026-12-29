@@ -287,7 +287,15 @@ pub fn studio_index_anim_assets(
             &mut items,
         )?;
         items.sort_by_cached_key(|a| {
+            let stem = Path::new(&a.name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let is_hex_hash =
+                stem.len() == 16 && stem.bytes().all(|b| b.is_ascii_hexdigit());
             (
+                is_hex_hash,
+                std::cmp::Reverse(if a.ext == "mrf" { a.size } else { 0 }),
                 a.name.to_ascii_lowercase(),
                 a.archive_label.clone(),
                 a.entry_index,
@@ -481,9 +489,6 @@ fn mrf_dto(name: String, bytes: &[u8], dict_name: Option<String>) -> Result<MrfI
         let mut pending = None;
         let mut edges = HashSet::new();
         for hash in &machine.transition_words {
-            if known_mrf_name(*hash).is_none() {
-                continue;
-            }
             if machine.states.contains(hash) && *hash != machine.initial_state {
                 pending = Some(*hash);
                 continue;
@@ -506,8 +511,93 @@ fn mrf_dto(name: String, bytes: &[u8], dict_name: Option<String>) -> Result<MrfI
                 }
             }
         }
+    } else {
+        // Blend-tree / container-only MoVE network (0 state machines): render decoded
+        // container nodes so clicking any .mrf always populates the canvas.
+        let mut seen = HashSet::new();
+        for node in parsed.graph.nodes.iter().filter(|n| n.kind == "state") {
+            let label = node
+                .id
+                .strip_prefix("0x")
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .map(mrf_label)
+                .unwrap_or_else(|| node.label.clone());
+            if !seen.insert(label.clone()) {
+                continue;
+            }
+            let i = graph.states.len();
+            graph.states.push(AnimStateDto {
+                id: label.clone(),
+                label: label.clone(),
+                clip: label,
+                dict: dict.clone(),
+                x: (90 + (i % 4) * 280) as f64,
+                y: (150 + (i / 4) * 180) as f64,
+                speed: 1.0,
+                loop_clip: i == 0,
+                upper_body: false,
+                secondary: false,
+                blend_in: 0.25,
+                blend_out: 0.25,
+                easing: "linear".into(),
+                pose_scale: 1.0,
+                duration: 1.0,
+            });
+        }
+        if graph.states.is_empty() && parsed.node_count > 0 {
+            let root_id = graph.name.clone();
+            graph.states.push(AnimStateDto {
+                id: root_id.clone(),
+                label: root_id.clone(),
+                clip: root_id,
+                dict: dict.clone(),
+                x: 120.0,
+                y: 160.0,
+                speed: 1.0,
+                loop_clip: true,
+                upper_body: false,
+                secondary: false,
+                blend_in: 0.25,
+                blend_out: 0.25,
+                easing: "linear".into(),
+                pose_scale: 1.0,
+                duration: 1.0,
+            });
+        }
+        if let Some(first) = graph.states.first() {
+            graph.default_state = first.id.clone();
+        }
+        for i in 1..graph.states.len() {
+            graph.transitions.push(AnimTransitionDto {
+                id: format!("t{i}"),
+                from: graph.states[i - 1].id.clone(),
+                to: graph.states[i].id.clone(),
+                event: String::new(),
+                guards: Vec::new(),
+                blend_time: 0.25,
+                priority: 0.0,
+                exit_time: None,
+                interruptible: true,
+            });
+        }
     }
-    let summary = format!("MoVE v19: {} nodes, {} machines, {} signals; primary state-machine scaffold. Clip names and transition anchors are inferred; verify before playback.{}", parsed.node_count, parsed.machines.len(), parsed.signals.len(), if parsed.machines.is_empty() { " No state-machine scaffold found." } else { "" });
+    let summary = if parsed.machines.is_empty() {
+        format!(
+            "MoVE v19 blend network: {} nodes ({} containers), {} signals.",
+            parsed.node_count,
+            graph.states.len(),
+            parsed.signals.len()
+        )
+    } else {
+        format!(
+            "MoVE v19: {} nodes, {} machines, {} signals, {} states, {} transitions.",
+            parsed.node_count,
+            parsed.machines.len(),
+            parsed.signals.len(),
+            graph.states.len(),
+            graph.transitions.len()
+        )
+    };
     Ok(MrfInspectDto {
         name,
         valid: true,
@@ -1677,7 +1767,7 @@ mod tests {
             vec!["bool", "float", "int", "hash", "event"]
         );
         assert!(report.graph.states.is_empty());
-        assert!(report.report_summary.contains("No state-machine scaffold"));
+        assert!(report.report_summary.contains("blend network"));
     }
     #[test]
     fn staging_queues_the_complete_script_and_keeps_validation_atomic() {
