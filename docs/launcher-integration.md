@@ -58,7 +58,7 @@ Every Windows and Linux bundle ships a UTF-8 (no BOM) `vise-bundle.json` at the 
   "platform": "windows-x64",
   "target_build": "1.0.2.1",
   "abi": "1.1",
-  "features": ["packages"],
+  "features": ["packages", "byte_ranges", "addon_by_key", "needs"],
   "entry_proxy": "xinput1_4.dll",
   "core_library": "vise_core.dll",
   "bundled_plugins": [
@@ -83,7 +83,7 @@ Every Windows and Linux bundle ships a UTF-8 (no BOM) `vise-bundle.json` at the 
 | `platform` | `string` | `"windows-x64"` or `"linux-x64"` |
 | `target_build` | `string` | Primary verified title build profile (e.g. `"1.0.2.1"`) |
 | `abi` | `string` | VISE C ABI version (`"1.1"`) |
-| `features` | `string[]` | Optional capability list. `"packages"` means the runtime discovers and loads `packages/<id>/` packages (see Package Root in §2). Absent on bundles without package support. |
+| `features` | `string[]` | Optional capability list. `"packages"` means the runtime discovers and loads `packages/<id>/` packages (see Package Root in §2); the other entries are listed under Package Capability Detection. Absent on bundles without package support. |
 | `entry_proxy` | `string` | Entry binary (`"xinput1_4.dll"` on Windows, `"libvise_core.so"` on Linux) |
 | `core_library` | `string` | Core runtime binary (`"vise_core.dll"` on Windows, `"libvise_core.so"` on Linux) |
 | `bundled_plugins` | `string[]` | Exact relative paths of plugins packaged in this archive |
@@ -98,6 +98,15 @@ Package support is advertised by the bundle manifest, not by the version string:
 - A bundle that supports `packages/<id>/` lists `"features": ["packages"]`.
 - A launcher must install a package as one `packages/<id>/` folder only when the installed `vise-bundle.json` contains `"packages"` in `features`. Checking the feature list is the contract; do not infer package support from `version`, `abi`, or file presence.
 - When the field is absent, or does not contain `"packages"`, deploy flat only if the bundle also ships a flat-compatible variant: entry `scripts/<id>.luau`, local modules `scripts/lib/<id>/**`, assets `scripts/<id>/assets/**`, and native files `plugins/<id>__<name>.asi`. Copying package files into those paths is not a working fallback: `require("@/core")`, `@/assets/...`, and `vise.mod` are package-only (old runtimes reject `@/`, and current flat scripts cannot load package modules). Without an author-provided flat variant, refuse the install and require a package-capable bundle instead of half-converting the mod. Old runtimes ignore `packages/` entirely, so a package installed against an old bundle is inert.
+- What vise-vfs reads from a package beyond `packages`, each listed by the release that ships it (the Linux bundle ships no vise-vfs, so it lists none of them):
+
+  | Entry | Meaning |
+  | :--- | :--- |
+  | `byte_ranges` | vise-vfs serves `packages/<id>/ranges/ranges.json` (`vise.byte_ranges.v1`) over title files |
+  | `addon_by_key` | vise-vfs registers `stream/**/addon/0x<16 hex>.<ext>` under that 64-bit key |
+  | `needs` | vise-vfs reads `<file>.needs` beside a loose `.zft`, `.zdr` or `.zdd` |
+
+  A tool that writes a package for one of these checks the entry, not the version: a runtime without it ignores the files. Where an older form serves the same content (a whole loose file in `stream/` or `overrides/` for an entry of an archive), the tool writes that; otherwise it refuses the install and asks for a runtime that lists the entry. Byte ranges over an archive itself (`.rpf`) have no older form: `stream/` does not accept `.rpf` files.
 - Unknown `features` entries must be ignored; the list is additive across releases, and old consumers that do not read it keep working.
 
 ---

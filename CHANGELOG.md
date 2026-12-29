@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Package capabilities in `vise-bundle.json` (`scripts/package-runner-bundle.ps1`, #626):** the Windows bundle lists `byte_ranges`, `addon_by_key` and `needs` in `features`, so a tool can check what vise-vfs reads from a package instead of comparing versions.
+
 ## [1.2.1] - 2026-12-29
 
 [Full release notes](docs/releases/v1.2.1.md)
