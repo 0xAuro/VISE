@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { el, button, scope, viewRoot, basename, bytes } from "./ui.js";
+import { decodeImage } from "./binary.js";
 import { mount as renderer } from "./model_view.js";
 export function mount(ctx, options = {}) {
   const root = viewRoot("models"),
@@ -26,6 +27,7 @@ export function mount(ctx, options = {}) {
     el("h2", "", "Model catalog"),
     search,
     pills,
+    (() => { const label = el("label", "lod-filter"), input = el("input"); input.type = "checkbox"; input.checked = true; input.setAttribute("aria-label", "Hide LODs"); input.onchange = () => { offset = 0; life.ready = load(); }; label.append(input, document.createTextNode("Hide LODs")); return label; })(),
     button("Open Local .glb/.obj", () => ctx.run(ctx.pickModel)),
   );
   for (const c of ["All", "Vehicles", "Peds", "Props", "Weapons", "World"]) {
@@ -37,6 +39,7 @@ export function mount(ctx, options = {}) {
         .forEach((n) => n.classList.toggle("active", n === b));
       life.ready = load();
     });
+    b.dataset.category = c.toLowerCase();
     b.classList.toggle("active", c === "All");
     pills.append(b);
   }
@@ -86,6 +89,7 @@ export function mount(ctx, options = {}) {
         ),
       );
     const asset = { ...m, path: m.path || m.name };
+    const detailPromise = m.external ? Promise.resolve({}) : ctx.invoke("studio_inspect_rpf_model", {archiveChain:m.archiveChain, entryIndex:m.entryIndex});
     child = renderer({
       ...ctx,
       stage: viewport,
@@ -93,6 +97,8 @@ export function mount(ctx, options = {}) {
       pickModel: ctx.pickModel,
       exportModel,
       replaceModel,
+      loadDetail: () => detailPromise,
+      loadTexture: key => ctx.invoke("studio_load_model_texture_vimg1", { archiveChain:m.archiveChain, entryIndex:m.entryIndex, textureKey:key }),
       loadMesh: () =>
         ctx.invoke(
           m.external ? "load_mesh_vmesh1" : "studio_load_rpf_model_vmesh1",
@@ -113,10 +119,7 @@ export function mount(ctx, options = {}) {
           [["Export GLB", exportModel]],
         );
       } else {
-        const d = await ctx.invoke("studio_inspect_rpf_model", {
-          archiveChain: m.archiveChain,
-          entryIndex: m.entryIndex,
-        });
+        const d = await detailPromise;
         if (!life.alive || id !== loadSeq) return;
         ctx.inspect(
           d.name,
@@ -138,6 +141,47 @@ export function mount(ctx, options = {}) {
         );
       }
       await meshReady;
+      if (!life.alive || id !== loadSeq || m.external) return;
+      const d = await detailPromise, rendererLife = child;
+      const section = el("section", "parts-materials"); section.append(el("h3", "", "Parts & Materials"));
+      for (const part of d.submeshes || []) {
+        const row = el("div", "material-part"), eye = button("Visible", () => {
+          const visible = eye.getAttribute("aria-pressed") !== "true";
+          eye.setAttribute("aria-pressed", String(visible)); eye.textContent = visible ? "Visible" : "Hidden";
+          rendererLife.setPartVisible(part.index, visible);
+        });
+        eye.setAttribute("aria-label", `Show ${part.name}`); eye.setAttribute("aria-pressed", "true");
+        row.append(el("strong", "", part.name), eye, el("small", "", `${part.shader || "Material"} | ${Number(part.triangleCount).toLocaleString()} tris`));
+        if (part.textureName || part.textureHash) {
+          row.append(el("small", "muted", part.textureName || part.textureHash));
+          const status = el("small", "replacement-status");
+          const pool = el("input"), key = el("input");
+          pool.placeholder = "Target .ttpf pool path"; pool.setAttribute("aria-label", `Texture pool for ${part.name}`);
+          pool.value = part.poolPath || d.poolPath || "";
+          key.placeholder = "0x + 16-digit texture key"; key.setAttribute("aria-label", `Texture key for ${part.name}`); key.value = part.textureHash || "";
+          const targets = el("div", "texture-target"); targets.hidden = true; targets.append(pool,key);
+          let pngPath;
+          const stage = button("Stage Texture", () => ctx.run(async () => {
+            if (!pool.value.trim() || !/^(?:0x)?[a-f0-9]{16}$/i.test(key.value.trim())) { status.textContent = "Enter a pool path and 16-digit key to stage."; return; }
+            await ctx.invoke("studio_stage_texture_replace", {pngPath, format:"BC7", poolPath:pool.value.trim(), keyHex:key.value.trim()});
+            if (!life.alive || id !== loadSeq) return;
+            await ctx.refreshStaged(); status.textContent = "Live preview | replacement staged";
+          })); targets.append(stage);
+          row.append(button("Replace Texture", () => ctx.run(async () => {
+            const path = await ctx.invoke("pick_file", {title:"Replace diffuse texture", extensions:["png"]});
+            if (!path || !life.alive || id !== loadSeq) return;
+            const image = decodeImage(await ctx.invoke("load_image_vimg1", {path, maxDim:4096}));
+            if (!life.alive || id !== loadSeq) return;
+            rendererLife.replaceTexture(part.index, image); pngPath = path;
+            status.textContent = "Live preview applied. Enter the target pool and key to stage.";
+            targets.hidden = false;
+            if (pool.value.trim() && /^(?:0x)?[a-f0-9]{16}$/i.test(key.value.trim())) stage.click();
+          })), status, targets);
+        }
+        section.append(row);
+      }
+      const inspector = document.querySelector("#inspector");
+      inspector.insertBefore(section, inspector.querySelector(".inspector-facts"));
     } catch (e) {
       if (life.alive && id === loadSeq) ctx.toast(String(e.message || e));
     }
@@ -150,8 +194,13 @@ export function mount(ctx, options = {}) {
         query: search.value || null,
         offset,
         limit: 80,
+        hideLodVariants: head.querySelector("[aria-label=\"Hide LODs\"]").checked,
       });
       if (!life.alive || id !== seq) return;
+      for (const pill of pills.querySelectorAll("button")) {
+        const c = pill.dataset.category, count = page.categoryCounts?.[c];
+        pill.textContent = c[0].toUpperCase() + c.slice(1) + (count == null ? "" : " " + count.toLocaleString("en-US"));
+      }
       total = page.total;
       ctx.state.modelCount = total;
       ctx.updateCounts();

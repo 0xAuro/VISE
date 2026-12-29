@@ -72,6 +72,7 @@ let socket,
   id = 0,
   pending = new Map(),
   errors = [],
+  graphicsLogs = [],
   checks = 0;
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 function check(value, message) {
@@ -154,6 +155,7 @@ try {
         ? p?.reject(new Error(msg.error.message))
         : p?.resolve(msg.result);
     }
+    if (msg.method === "Log.entryAdded") graphicsLogs.push(msg.params.entry.text);
     if (msg.method === "Runtime.exceptionThrown")
       errors.push(
         msg.params.exceptionDetails.exception?.description ||
@@ -161,6 +163,7 @@ try {
       );
   };
   await send("Runtime.enable");
+  await send("Log.enable");
   await send("Page.enable");
   await send("Emulation.setDeviceMetricsOverride", {
     width: 1280,
@@ -252,6 +255,38 @@ try {
             "Selected model opens 300px inspector",
           );
         }
+        if (view === "models") {
+          check(await evaluate(`document.querySelector('[aria-label="Render mode"]').value==='Textured' && document.querySelector('[data-view="model_view"]').dataset.textures==='2' && document.querySelector('[data-view="model_view"]').dataset.drawCalls==='3'`), "Two real diffuse textures and three per-part draws, including clay fallback");
+          check(await evaluate(`document.querySelector('.filter-pills').textContent.includes('Vehicles 1,200') && document.querySelector('.filter-pills').textContent.includes('Peds 1,450') && document.querySelector('[aria-label="Hide LODs"]').checked`), "Exact category counts and default Hide LODs");
+          await evaluate(`window.__beforePart=document.querySelector('#gl').toDataURL();document.querySelector('.material-part button').click()`); await pause(120);
+          check(await evaluate(`document.querySelector('[data-view="model_view"]').dataset.drawCalls==='2' && window.__beforePart!==document.querySelector('#gl').toDataURL()`), "Eye hides actual part draw and pixels");
+          await evaluate(`document.querySelector('.material-part button').click()`); await pause(80);
+          await evaluate(`window.__beforeBones=document.querySelector('#gl').toDataURL()`);
+          await click("Bones");
+          check(await evaluate(`document.querySelector('[data-view="model_view"]').dataset.bonesVisible==='true' && window.__beforeBones!==document.querySelector('#gl').toDataURL()`), "3D skeleton joints and segments enabled");
+          for (const preset of ["Front","Side","Top","Iso"]) { await click(preset); check(await evaluate(`document.querySelector('[data-view="model_view"]').dataset.camera===${JSON.stringify(preset)}`), "Camera preset " + preset); }
+          await click("Frame (F)"); await click("Grid"); await click("Bounds"); await click("Turntable"); await click("Turntable");
+          for (const mode of ["Lit Clay", "Wireframe", "Normals", "Textured"]) {
+            await evaluate(`document.querySelector('[aria-label="Render mode"]').value=${JSON.stringify(mode)}`); await pause(80);
+            check(await evaluate(`document.querySelector('#gl').getContext('webgl2').getError()===0`), "Clean WebGL render mode " + mode);
+          }
+          await evaluate(`document.querySelector('[aria-label="Hide LODs"]').click()`); await settled();
+          check(await evaluate(`(async()=>{const {previewCalls}=await import('./preview.js');return previewCalls.filter(c=>c.command==='studio_index_models').at(-1).args.hideLodVariants===false;})()`), "Hide LODs passes false when unchecked");
+          await evaluate(`document.querySelector('[aria-label="Hide LODs"]').click()`); await settled();
+          check(await evaluate(`(async()=>{const {previewCalls}=await import('./preview.js');return previewCalls.filter(c=>c.command==='studio_index_models').at(-1).args.hideLodVariants===true;})()`), "Hide LODs passes true when checked");
+          await screenshot(`v4-checkerboard-${width}x${height}-${dpr}`);
+          await evaluate(`window.__beforeReplace=document.querySelector('#gl').toDataURL();[...document.querySelectorAll('.material-part button')].find(b=>b.textContent==='Replace Texture').click()`);
+          await until(`document.querySelector('[data-view="model_view"]').dataset.replacedTexture==='0'`); await pause(100);
+          check(await evaluate(`window.__beforeReplace!==document.querySelector('#gl').toDataURL() && document.querySelector('.texture-target').hidden===false && document.querySelector('.replacement-status').textContent.includes('Live preview')`), "PNG uploaded instantly; missing pool prompts inline for staging");
+          await screenshot(`v4-textured-bones-${width}x${height}-${dpr}`);
+          await evaluate(`window.__pngDownload=false;window.__anchorClick=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){if(this.download.endsWith('.png'))fetch(this.href).then(r=>r.arrayBuffer()).then(b=>{const a=new Uint8Array(b);window.__pngDownload=a[0]===137&&a[1]===80&&a[2]===78&&a[3]===71;});else window.__anchorClick.call(this);};`);
+          await click("Screenshot"); await until(`window.__pngDownload`);
+          check(true,"Screenshot exports a valid canvas PNG");
+          await evaluate(`HTMLAnchorElement.prototype.click=window.__anchorClick;document.querySelector('.texture-target input').value='F:/Preview/ttdb_vehicles.ttpf';[...document.querySelectorAll('.material-part button')].find(b=>b.textContent==='Stage Texture').click()`);
+          await until(`document.querySelector('.replacement-status').textContent.includes('replacement staged')`);
+          check(await evaluate(`window.__VISE_STUDIO__.state.staged.some(c=>c.kind==='texture')`),"Live custom texture stages through pool and key");
+          await evaluate(`(async()=>{const {demoInvoke}=await import('./preview.js');await demoInvoke('studio_clear_staged');await window.__VISE_STUDIO__.refreshStaged();})()`);
+        }
         if (view === "textures")
           check(
             await evaluate(
@@ -304,6 +339,31 @@ try {
         "Archive tree contains only native entries",
       );
       await screenshot(`archive-tree-${width}x${height}-${dpr}`);
+      await evaluate(`[...document.querySelectorAll('.archive-table tbody tr')].find(r=>r.textContent.includes('downtown.zmap')).click()`);
+      await until(`document.querySelectorAll('.placements-table tbody tr').length===72`);
+      check(await evaluate(`!document.querySelector('.placements-host').hidden && document.querySelector('.placements-map').width>0 && document.querySelector('.placements-tools').textContent.includes('72 / 72')`), "Zmap defaults to interactive Placements map and full entity table");
+      await evaluate(`document.querySelector('.placements-table tbody tr').click()`);
+      check(await evaluate(`document.querySelector('.placements-view').dataset.selected==='0' && document.querySelector('.placements-table tbody tr').classList.contains('selected')`), "Placement row selects map entity");
+      const dot = await evaluate(`(()=>{const r=document.querySelector('.placements-map').getBoundingClientRect(),k=Math.min((r.width-50)/320,(r.height-40)/260);return {x:r.left+r.width/2-108*k,y:r.top+r.height/2+112*k};})()`);
+      await send("Input.dispatchMouseEvent",{type:"mousePressed",x:dot.x,y:dot.y,button:"left",clickCount:1});
+      await send("Input.dispatchMouseEvent",{type:"mouseReleased",x:dot.x,y:dot.y,button:"left",clickCount:1});
+      check(await evaluate(`document.querySelector('.placements-view').dataset.selected==='1' && document.querySelectorAll('.placements-table tbody tr')[1].classList.contains('selected')`),"Clicking spatial dot highlights matching table row");
+      await screenshot(`v4-placement-selection-${width}x${height}-${dpr}`);
+      await evaluate(`window.__beforePan=document.querySelector('.placements-map').toDataURL()`);
+      await send("Input.dispatchMouseEvent",{type:"mousePressed",x:dot.x,y:dot.y,button:"left",clickCount:1});
+      await send("Input.dispatchMouseEvent",{type:"mouseMoved",x:dot.x+35,y:dot.y-20,button:"left",buttons:1});
+      await send("Input.dispatchMouseEvent",{type:"mouseReleased",x:dot.x+35,y:dot.y-20,button:"left",clickCount:1});
+      check(await evaluate(`window.__beforePan!==document.querySelector('.placements-map').toDataURL()`),"Dragging pans spatial map pixels");
+      await evaluate(`document.querySelector('.placements-map').dispatchEvent(new WheelEvent('wheel',{deltaY:-300,bubbles:true,cancelable:true,clientX:500,clientY:300}))`);
+      check(await evaluate(`Number(document.querySelector('.placements-view').dataset.zoom)>1`), "Spatial map zoom");
+      await evaluate(`window.constSearch=document.querySelector('[aria-label="Search placements"]');constSearch.value='palm';constSearch.dispatchEvent(new Event('input'))`);
+      check(await evaluate(`document.querySelectorAll('.placements-table tbody tr').length===18`), "Placement archetype search filters map and table");
+      await screenshot(`v4-placements-${width}x${height}-${dpr}`);
+      check(await evaluate(`(()=>{const s=document.querySelector('#stage').getBoundingClientRect();return [...document.querySelectorAll('.placements-map,.placements-table-scroll,.placements-tools')].every(n=>{const r=n.getBoundingClientRect();return r.left>=s.left&&r.right<=s.right+.1&&r.bottom<=s.bottom+.1;});})()`), "Placement canvas and table fit stage");
+      await click("XML / Meta"); check(await evaluate(`!document.querySelector('.xml-editor').hidden && document.querySelector('.xml-editor').value.includes('CEntityDef')`), "Zmap XML alongside placements");
+      await click("Hex"); check(await evaluate(`!document.querySelector('.hex-view').hidden`), "Zmap Hex alongside placements");
+      await click("Back to archive");
+
       await click("Open archive");
       check(
         await evaluate(
@@ -503,6 +563,7 @@ try {
     ),
     "Frozen VMESH1 optional normals, UVs, joints, weights and truncation validated",
   );
+  check(await evaluate(`(async()=>{const {fixtureCar}=await import('./preview.js');const {decodeMesh}=await import('./model_view.js');const data=new Uint8Array(fixtureCar()),m=decodeMesh(data);let rejected=0;for(const bad of [data.subarray(0,data.length-1),new Uint8Array([...data,0])])try{decodeMesh(bad);}catch{rejected++;}return m.submeshes.length===3&&m.submeshes[2].start===72&&m.submeshes[2].count===144&&m.uvs.length===288&&rejected===2;})()`),"Native v4 VMESH1 submesh extension, UVs, ranges and truncation validated");
   check(
     await evaluate(
       `(async()=>{const {decodeImage}=await import('./binary.js');const parts=[],put=(v,n)=>{const b=new Uint8Array(n),d=new DataView(b.buffer);n===2?d.setUint16(0,v,true):d.setUint32(0,v,true);parts.push(b);},str=s=>{const b=new TextEncoder().encode(s);put(b.length,2);parts.push(b);};parts.push(new TextEncoder().encode('VIMG1'));put(1,2);[1,1,0,1].forEach(v=>put(v,4));str('rgba8');str('BC7');str('pixel');put(4,4);parts.push(new Uint8Array([10,20,30,255]));const bytes=new Uint8Array(parts.reduce((s,b)=>s+b.length,0));let o=0;parts.forEach(b=>{bytes.set(b,o);o+=b.length;});const img=decodeImage(bytes);let rejected=false;try{decodeImage(bytes.subarray(0,bytes.length-1));}catch{rejected=true;}return img.rgba[2]===30&&img.width===1&&rejected;})()`,

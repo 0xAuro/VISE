@@ -1906,3 +1906,37 @@ kbd {
 .inspector-name {
   font-size: 15px;
 }
+
+/* Studio v4 viewport, material inspector and spatial placements. */
+.lod-filter { display:flex; align-items:center; gap:7px; margin-top:12px; font-size:11px; }
+.catalog-head .lod-filter input { width:auto; margin:0; accent-color:var(--accent); }
+.vp-toolbar { width:calc(100% - 24px); box-sizing:border-box; }
+.model-hint { bottom:158px; left:12px; right:12px; font-size:9px; text-align:center; }
+#hud { left:16px; right:12px; overflow-wrap:anywhere; }
+.parts-materials { margin-top:22px; border-top:1px solid var(--line); padding-top:16px; }
+.parts-materials h3 { font-size:12px; margin:0 0 10px; }
+.material-part { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:7px; padding:12px 0; border-bottom:1px solid var(--line); }
+.material-part strong { font-size:12px; align-self:center; overflow-wrap:anywhere; }
+.material-part small, .texture-target { grid-column:1 / -1; font-size:10px; overflow-wrap:anywhere; }
+.material-part button { font-size:10px; padding:4px 8px; }
+.material-part small { color:var(--fg-3); }
+.texture-target { display:grid; gap:6px; }
+.texture-target input { width:100%; min-width:0; box-sizing:border-box; font-size:10px; }
+.texture-target[hidden], .placements-host[hidden] { display:none; }
+.placements-host { flex:1; min-height:0; min-width:0; display:flex; }
+.placements-view { flex:1; display:flex; flex-direction:column; min-height:0; min-width:0; gap:10px; }
+.placements-tools { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.placements-tools input { width:200px; max-width:100%; }
+.placements-tools span { font-size:10px; color:var(--fg-3); overflow-wrap:anywhere; }
+.placements-map { display:block; width:100%; height:45%; min-height:140px; flex:1 1 45%; border:1px solid var(--line); border-radius:4px; touch-action:none; cursor:crosshair; box-sizing:border-box; }
+.placements-table-scroll { flex:1 1 40%; min-height:100px; overflow:auto; }
+.placements-table { width:100%; font-size:10px; border-collapse:collapse; }
+.placements-table th { position:sticky; top:0; background:var(--bg-chrome); text-align:left; }
+.placements-table th,.placements-table td { padding:7px 9px; border-bottom:1px solid var(--line); }
+.placements-table tr.selected { background:var(--accent-soft); color:var(--accent); }
+.placements-table button { font-size:10px; white-space:nowrap; }
+.toolbar [aria-selected="true"] { color:var(--accent); background:var(--accent-soft); }
+
+.model-hint { bottom:102px; }
+.parts-materials { margin-top:14px; margin-bottom:20px; }
+.placements-host { padding:0 12px 12px; }

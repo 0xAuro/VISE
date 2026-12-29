@@ -1,12 +1,12 @@
 ﻿// SPDX-License-Identifier: MIT. Original WebGL2 renderer and orbit camera.
-import { Reader } from "./binary.js";
-import { el, button, scope, viewRoot } from "./ui.js";
+import { Reader, decodeImage } from "./binary.js";
+import { el, button, scope, viewRoot, download } from "./ui.js";
 export function decodeMesh(payload) {
   const r = new Reader(payload);
   if (r.text(6) !== "VMESH1" || r.u16() !== 1)
     throw new Error("Invalid VMESH1 header");
   const flags = r.u32();
-  if (flags & ~7) throw new Error("Unknown VMESH1 flags");
+  if (flags & ~15) throw new Error("Unknown VMESH1 flags");
   const lod = r.u32(),
     name = r.str(),
     material = r.str(),
@@ -35,6 +35,18 @@ export function decodeMesh(payload) {
   }
   const min = Array.from(r.floats(3)),
     max = Array.from(r.floats(3));
+  const submeshes = [];
+  if (flags & 8) {
+    const total = r.u32();
+    if (total > (r.bytes.length - r.offset) / 12) throw Error("Truncated submesh table");
+    let end = 0;
+    for (let index = 0; index < total; index++) {
+      const start = r.u32(), count = r.u32(), name = r.str(), material = r.str();
+      if (start !== end || !count || count % 3 || start + count > n) throw Error("Invalid submesh range");
+      end = start + count; submeshes.push({index, start, count, name, material});
+    }
+    if (end !== n) throw Error("Submeshes must cover mesh indices");
+  }
   r.done();
   if (!count || !n || n % 3) throw new Error("Mesh has no valid triangles");
   if (min.some((v, i) => v > max[i])) throw new Error("Invalid mesh bounds");
@@ -50,7 +62,7 @@ export function decodeMesh(payload) {
     indices,
     min,
     max,
-    count,
+    count, submeshes,
   };
 }
 const sub = (a, b) => a.map((v, i) => v - b[i]),
@@ -151,7 +163,7 @@ export function mount(ctx) {
   const toolbar = el("div", "vp-toolbar"),
     mode = el("select");
   mode.setAttribute("aria-label", "Render mode");
-  ["Lit", "Clay", "Wireframe", "Normals"].forEach((v) => {
+  ["Textured", "Lit Clay", "Wireframe", "Normals"].forEach((v) => {
     const o = el("option", "", v);
     o.value = v;
     mode.append(o);
@@ -163,7 +175,8 @@ export function mount(ctx) {
     indexBuffer,
     wireBuffer,
     gridVao,
-    boundsVao,
+    boundsVao, bonesVao, jointsVao, boneLines = 0, boneJoints = 0, bones = false,
+    parts = [], detail = {},
     frameId = 0,
     radius = 1,
     target = [0, 0, 0],
@@ -175,12 +188,16 @@ export function mount(ctx) {
     bounds = false,
     drag = null,
     lastTime = 0;
+  const fittedDistance = () => {
+    const aspect = Math.max(.1, canvas.clientWidth / Math.max(1, canvas.clientHeight));
+    return radius * 1.22 / Math.sin(Math.atan(Math.tan(Math.PI / 8) * Math.min(1, aspect)));
+  };
   const resources = [];
   const control = [];
-  const frame = button("Frame", () => {
+  const frame = button("Frame (F)", () => {
     if (mesh) {
       target = mesh.min.map((v, i) => (v + mesh.max[i]) / 2);
-      distance = radius * 3.1;
+      distance = fittedDistance();
       yaw = 0.8;
       pitch = 0.4;
     }
@@ -215,8 +232,17 @@ export function mount(ctx) {
   replaceBtn.title = ctx.asset.external
     ? "Choose a donor game model in the catalog to replace"
     : "Stage a GLB replacement";
+  const presets = [["Front", -Math.PI / 2, 0], ["Side", 0, 0], ["Top", -Math.PI / 2, Math.PI / 2 - .0001], ["Iso", .8, .4]].map(([label, y, p]) => button(label, () => { yaw = y; pitch = p; root.dataset.camera = label; }));
+  const bonesBtn = button("Bones", () => {
+    bones = !bones; bonesBtn.setAttribute("aria-pressed", String(bones));
+  });
+  bonesBtn.setAttribute("aria-pressed", "false");
+  const shot = button("Screenshot", () => {
+    render(performance.now(), false);
+    canvas.toBlob(blob => { if (blob) download(blob, ctx.asset.name.replace(/\.[^.]+$/, "") + ".png", "image/png"); }, "image/png");
+  });
   toolbar.append(
-    frame,
+    ...presets, frame, bonesBtn, shot,
     mode,
     boundsBtn,
     gridBtn,
@@ -224,7 +250,7 @@ export function mount(ctx) {
     exportBtn,
     replaceBtn,
   );
-  control.push(frame, mode, boundsBtn, gridBtn, turnBtn, exportBtn);
+  control.push(...presets, frame, mode, boundsBtn, gridBtn, turnBtn, exportBtn, bonesBtn, shot);
   control.forEach((b) => (b.disabled = true));
   root.append(canvas, hud, message, hint, toolbar);
   ctx.stage.append(root);
@@ -252,7 +278,7 @@ export function mount(ctx) {
     resources.push(() => gl.deleteBuffer(b));
     return b;
   }
-  function makeVao(positions, normals) {
+  function makeVao(positions, normals, uvs) {
     const v = gl.createVertexArray();
     gl.bindVertexArray(v);
     buffer(positions);
@@ -266,11 +292,14 @@ export function mount(ctx) {
       gl.disableVertexAttribArray(1);
       gl.vertexAttrib3f(1, 0, 0, 1);
     }
+    if (uvs) {
+      buffer(uvs); gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 0, 0);
+    } else { gl.disableVertexAttribArray(2); gl.vertexAttrib2f(2, 0, 0); }
     resources.push(() => gl.deleteVertexArray(v));
     return v;
   }
   function init() {
-    gl = canvas.getContext("webgl2", { antialias: true, alpha: false });
+    gl = canvas.getContext("webgl2", { antialias: false, alpha: false, preserveDrawingBuffer: true });
     if (!gl)
       throw new Error(
         "WebGL2 is unavailable on this device. Geometry was decoded successfully.",
@@ -282,7 +311,7 @@ export function mount(ctx) {
       compile(
         gl.VERTEX_SHADER,
         `#version 300 es
-layout(location=0) in vec3 position;layout(location=1) in vec3 normal;uniform mat4 mvp;out vec3 n;void main(){n=normal;gl_Position=mvp*vec4(position,1.0);}`,
+layout(location=0) in vec3 position;layout(location=1) in vec3 normal;layout(location=2) in vec2 uv;uniform mat4 mvp;out vec3 n;out vec2 texcoord;void main(){n=normal;texcoord=uv;gl_PointSize=7.0;gl_Position=mvp*vec4(position,1.0);}`,
       ),
     );
     gl.attachShader(
@@ -290,14 +319,18 @@ layout(location=0) in vec3 position;layout(location=1) in vec3 normal;uniform ma
       compile(
         gl.FRAGMENT_SHADER,
         `#version 300 es
-precision highp float;in vec3 n;uniform vec3 color;uniform int lit;out vec4 result;void main(){float l=lit==1?.28+.72*max(dot(normalize(n),normalize(vec3(.5,-.6,1.0))),0.0):1.0;result=vec4(lit==2?normalize(n)*.5+.5:color*l,1.0);}`,
+precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform int lit;uniform bool textured;uniform sampler2D diffuse;out vec4 result;void main(){vec4 base=textured?texture(diffuse,texcoord):vec4(color,1.0);if(base.a<.08)discard;float l=lit==1?.32+.68*max(dot(normalize(n),normalize(vec3(.5,-.6,1.0))),0.0):1.0;result=vec4(lit==2?normalize(n)*.5+.5:base.rgb*l,base.a);}`,
       ),
     );
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS))
       throw new Error(gl.getProgramInfoLog(program));
     gl.useProgram(program);
-    vao = makeVao(mesh.positions, buildNormals(mesh));
+    const fallback = gl.createTexture(); resources.push(() => gl.deleteTexture(fallback));
+    gl.bindTexture(gl.TEXTURE_2D, fallback);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255,255,255,255]));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    vao = makeVao(mesh.positions, buildNormals(mesh), mesh.uvs);
     indexBuffer = buffer(mesh.indices, gl.ELEMENT_ARRAY_BUFFER);
     const wires = new Uint32Array(mesh.indices.length * 2);
     for (let i = 0; i < mesh.indices.length; i += 3) {
@@ -339,15 +372,26 @@ precision highp float;in vec3 n;uniform vec3 color;uniform int lit;out vec4 resu
       for (const bit of [1, 2, 4])
         if (!(i & bit)) b.push(...p[i], ...p[i | bit]);
     boundsVao = makeVao(new Float32Array(b));
+    const joints = [], segments = [], byIndex = new Map((detail.bones || []).map(b => [b.index, b]));
+    for (const b of detail.bones || []) {
+      if (!b.pos?.every(Number.isFinite)) continue;
+      joints.push(...b.pos);
+      const parent = byIndex.get(b.parent);
+      if (parent?.pos?.every(Number.isFinite)) segments.push(...parent.pos, ...b.pos);
+    }
+    bonesVao = makeVao(new Float32Array(segments)); jointsVao = makeVao(new Float32Array(joints));
+    boneLines = segments.length / 3; boneJoints = joints.length / 3;
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.enable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
   }
-  function render(time) {
+  function render(time, schedule = true) {
     if (!life.alive || !gl || !program) return;
     const dt = lastTime ? Math.min((time - lastTime) / 1000, 0.1) : 0;
     lastTime = time;
     if (turntable) yaw += dt * 0.4;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // Supersampling keeps edges and PNG readback crisp without MSAA resolve feedback in WebView/ANGLE.
+    const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1.5), 2);
     const w = Math.max(1, Math.round(canvas.clientWidth * dpr)),
       h = Math.max(1, Math.round(canvas.clientHeight * dpr));
     if (canvas.width !== w || canvas.height !== h) {
@@ -376,6 +420,7 @@ precision highp float;in vec3 n;uniform vec3 color;uniform int lit;out vec4 resu
     );
     const color = gl.getUniformLocation(program, "color"),
       lit = gl.getUniformLocation(program, "lit");
+    gl.uniform1i(gl.getUniformLocation(program, "textured"), 0);
     gl.uniform1i(lit, 0);
     if (grid) {
       gl.bindVertexArray(gridVao);
@@ -388,21 +433,33 @@ precision highp float;in vec3 n;uniform vec3 color;uniform int lit;out vec4 resu
       lit,
       mode.value === "Normals" ? 2 : mode.value === "Wireframe" ? 0 : 1,
     );
-    if (mode.value === "Lit") gl.uniform3f(color, 0.87, 0.64, 0.73);
-    if (mode.value === "Wireframe") {
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireBuffer);
-      gl.drawElements(gl.LINES, mesh.indices.length * 2, gl.UNSIGNED_INT, 0);
-    } else {
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
-      gl.drawElements(gl.TRIANGLES, mesh.indices.length, gl.UNSIGNED_INT, 0);
+    let draws = 0;
+    for (const part of parts) {
+      if (!part.visible || !part.count) continue;
+      const textured = mode.value === "Textured" && !!part.texture && !!mesh.uvs;
+      gl.uniform1i(gl.getUniformLocation(program, "textured"), textured ? 1 : 0);
+      if (textured) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, part.texture); }
+      const wire = mode.value === "Wireframe";
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wire ? wireBuffer : indexBuffer);
+      gl.drawElements(wire ? gl.LINES : gl.TRIANGLES, part.count * (wire ? 2 : 1), gl.UNSIGNED_INT, part.start * 4 * (wire ? 2 : 1));
+      draws++;
     }
+    root.dataset.drawCalls = String(draws);
+    gl.uniform1i(gl.getUniformLocation(program, "textured"), 0);
     if (bounds) {
       gl.bindVertexArray(boundsVao);
       gl.uniform1i(lit, 0);
       gl.uniform3f(color, 1, 0.46, 0.67);
       gl.drawArrays(gl.LINES, 0, 24);
     }
-    frameId = window.requestAnimationFrame(render);
+    if (bones && boneJoints) {
+      gl.disable(gl.DEPTH_TEST); gl.uniform1i(lit, 0); gl.uniform3f(color, 1, .34, .62);
+      gl.bindVertexArray(bonesVao); gl.drawArrays(gl.LINES, 0, boneLines);
+      gl.bindVertexArray(jointsVao); gl.drawArrays(gl.POINTS, 0, boneJoints);
+      gl.enable(gl.DEPTH_TEST);
+    }
+    root.dataset.bonesVisible = String(bones && boneJoints > 0);
+    if (schedule) frameId = window.requestAnimationFrame(render);
   }
   life.on(canvas, "contextmenu", (e) => e.preventDefault());
   life.on(canvas, "pointerdown", (e) => {
@@ -459,7 +516,8 @@ precision highp float;in vec3 n;uniform vec3 color;uniform int lit;out vec4 resu
   });
   life.ready = (async () => {
     try {
-      const payload = await ctx.loadMesh();
+      const [payload, loadedDetail] = await Promise.all([ctx.loadMesh(), ctx.loadDetail ? ctx.loadDetail() : {}]);
+      detail = loadedDetail || {};
       if (!life.alive) return;
       mesh = decodeMesh(payload);
       radius = Math.max(
@@ -467,13 +525,35 @@ precision highp float;in vec3 n;uniform vec3 color;uniform int lit;out vec4 resu
         Math.hypot(...mesh.min.map((v, i) => mesh.max[i] - v)) / 2,
       );
       target = mesh.min.map((v, i) => (v + mesh.max[i]) / 2);
-      distance = radius * 3.1;
+      distance = fittedDistance();
       hud.lastChild.textContent = `${mesh.count.toLocaleString()} verts · ${(mesh.indices.length / 3).toLocaleString()} tris · 1 submesh`;
       hud.append(el("div", "", `${mesh.material} · LOD ${mesh.lod}`));
+      let start = 0;
+      const metadata = new Map((detail.submeshes || []).map(p => [p.index, p]));
+      const ranges = mesh.submeshes.length ? mesh.submeshes : (detail.submeshes?.length ? [...detail.submeshes].sort((a,b) => a.index-b.index) : [{index:0, triangleCount:mesh.indices.length / 3}]);
+      parts = ranges.map(range => {
+        const p = {...range, ...metadata.get(range.index)};
+        const count = range.count ?? p.triangleCount * 3, first = range.start ?? start;
+        if (!Number.isSafeInteger(count) || count < 0 || first !== start || first + count > mesh.indices.length) throw Error("Submesh ranges do not match VMESH1");
+        const part = {...p, start:first, count, visible:true, texture:null}; start += count; return part;
+      });
+      if (start !== mesh.indices.length) throw Error("Submesh ranges do not cover VMESH1");
       init();
+      hud.querySelector("span").textContent = `${mesh.count.toLocaleString()} verts | ${(mesh.indices.length / 3).toLocaleString()} tris | ${parts.length} parts`;
+      bonesBtn.disabled = !boneJoints;
       control.forEach((b) => (b.disabled = false));
+      bonesBtn.disabled = !boneJoints;
       replaceBtn.disabled = !!ctx.asset.external;
       frameId = window.requestAnimationFrame(render);
+      await Promise.all(parts.map(async part => {
+        const key = part.textureName || part.textureHash;
+        if (!key || !ctx.loadTexture) return;
+        try {
+          const image = decodeImage(await ctx.loadTexture(key));
+          if (life.alive && !part.replaced) upload(part, image);
+        } catch (error) { if (life.alive) ctx.log(`Texture ${key}: ${error.message || error}; using Lit Clay`); }
+      }));
+      root.dataset.textures = String(parts.filter(p => p.texture).length);
       ctx.log(
         `Loaded ${ctx.asset.name} · ${mesh.count.toLocaleString()} vertices`,
       );
@@ -481,5 +561,24 @@ precision highp float;in vec3 n;uniform vec3 color;uniform int lit;out vec4 resu
       fail(e);
     }
   })();
+  function upload(part, image) {
+    if (!life.alive || !gl) return;
+    if (!part.texture) {
+      part.texture = gl.createTexture(); const texture = part.texture;
+      resources.push(() => gl.deleteTexture(texture));
+    }
+    gl.bindTexture(gl.TEXTURE_2D, part.texture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, image.width, image.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, image.rgba);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    root.dataset.textures = String(parts.filter(p => p.texture).length);
+  }
+  life.setPartVisible = (index, visible) => { const p = parts.find(p => p.index === index); if (p) p.visible = visible; };
+  life.replaceTexture = (index, image) => {
+    const p = parts.find(p => p.index === index);
+    if (p) { p.replaced = true; upload(p, image); mode.value = "Textured"; root.dataset.replacedTexture = String(index); }
+  };
   return life;
 }

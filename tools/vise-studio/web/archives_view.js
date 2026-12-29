@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { el, button, scope, viewRoot, bytes, basename } from "./ui.js";
+import { mountPlacements } from "./placements_view.js";
 import { decodeImage } from "./binary.js";
 export function mount(ctx, options = {}) {
   const root = viewRoot("archives"),
@@ -12,7 +13,7 @@ export function mount(ctx, options = {}) {
   let chain = options.archiveChain || [],
     kind = "all",
     seq = 0,
-    timer;
+    timer, placementLife;
   search.placeholder = "Search this archive";
   search.setAttribute("aria-label", "Search archives");
   bar.append(crumbs, search, pills);
@@ -86,10 +87,13 @@ export function mount(ctx, options = {}) {
     await documentView(e);
   }
   async function documentView(e) {
+    placementLife?.dispose();
     const id = ++seq;
     ctx.inspect(null);
     body.replaceChildren(el("div", "empty", "Reading document..."));
     try {
+      const isZmap = e.ext.toLowerCase() === "zmap";
+      const placementsPromise = isZmap ? ctx.invoke("studio_parse_zmap_entities", args(e)).then(data => ({data}), error => ({error})) : null;
       const d = await ctx.invoke("studio_read_rpf_xml", args(e));
       if (!life.alive || id !== seq) return;
       breadcrumbs(d.name);
@@ -113,6 +117,12 @@ export function mount(ctx, options = {}) {
         "",
       );
       hex.hidden = true;
+      const placements = el("div", "placements-host"); placements.hidden = true;
+      const selectTab = tab => {
+        editor.hidden = tab !== "xml"; hex.hidden = tab !== "hex"; placements.hidden = tab !== "placements";
+        toolbar.querySelectorAll("[data-tab]").forEach(b => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
+      };
+      const tabButton = (label, tab) => { const b = button(label, () => selectTab(tab)); b.dataset.tab = tab; b.setAttribute("role", "tab"); return b; };
       const stage = button(
         "Stage XML Edit",
         () =>
@@ -141,18 +151,22 @@ export function mount(ctx, options = {}) {
         button("Back to archive", () => {
           life.ready = load();
         }),
-        button("XML / Meta", () => {
-          editor.hidden = false;
-          hex.hidden = true;
-        }),
-        button("Hex", () => {
-          editor.hidden = true;
-          hex.hidden = false;
-        }),
+        tabButton("XML / Meta", "xml"),
+        tabButton("Hex", "hex"),
         stage,
         button("Extract File", () => ctx.run(() => extract(e))),
       );
-      body.append(toolbar, editor, hex, feedback);
+      if (isZmap) toolbar.insertBefore(tabButton("Placements", "placements"), stage);
+      body.append(toolbar, editor, hex, placements, feedback);
+      selectTab(isZmap ? "placements" : "xml");
+      if (placementsPromise) {
+        placements.textContent = "Loading placements...";
+        const result = await placementsPromise;
+        if (!life.alive || id !== seq) return;
+        placements.replaceChildren();
+        if (result.error) placements.textContent = "Placements unavailable: " + String(result.error.message || result.error);
+        else placementLife = mountPlacements(ctx, placements, result.data);
+      }
       body.classList.add("document-open");
       ctx.inspect(
         d.name,
@@ -174,6 +188,7 @@ export function mount(ctx, options = {}) {
     }
   }
   async function dictionary(e) {
+    placementLife?.dispose();
     const id = ++seq;
     body.replaceChildren(el("div", "empty", "Reading texture dictionary..."));
     try {
@@ -246,6 +261,7 @@ export function mount(ctx, options = {}) {
     }
   }
   async function load() {
+    placementLife?.dispose();
     const id = ++seq;
     ctx.inspect(null);
     body.classList.remove("document-open");
@@ -337,6 +353,7 @@ export function mount(ctx, options = {}) {
   };
   life.add(() => {
     ++seq;
+    placementLife?.dispose();
     clearTimeout(timer);
   });
   life.ready = load();
