@@ -781,63 +781,182 @@ pub fn compile_vanim_json(text: &str) -> StudioResult<(String, Vec<u8>)> {
     Ok((spec.dict.trim().to_string(), bytes))
 }
 
+fn bone_rot_quat(rot_deg: [f32; 3], weight: f32) -> [f64; 4] {
+    let [rx, ry, rz] = rot_deg.map(|v| (v as f64) * std::f64::consts::PI / 360.0);
+    let qz = [0.0, 0.0, rz.sin(), rz.cos()];
+    let qy = [0.0, ry.sin(), 0.0, ry.cos()];
+    let qx = [rx.sin(), 0.0, 0.0, rx.cos()];
+    let q = canonical_quat(qmul(qmul(qz, qy), qx));
+    let angle = q[3].clamp(-1.0, 1.0).acos();
+    let s = angle.sin();
+    if s < 1e-8 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        let k = (angle * weight as f64).sin() / s;
+        canonical_quat([q[0] * k, q[1] * k, q[2] * k, (angle * weight as f64).cos()])
+    }
+}
+
+fn slerp_quat(a: [f64; 4], mut b: [f64; 4], t: f64) -> [f64; 4] {
+    let mut dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if dot < 0.0 {
+        dot = -dot;
+        for c in &mut b {
+            *c = -*c;
+        }
+    }
+    if dot > 0.9995 {
+        return canonical_quat([
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+            a[3] + (b[3] - a[3]) * t,
+        ]);
+    }
+    let theta = dot.clamp(-1.0, 1.0).acos();
+    let sin_t = theta.sin();
+    let w0 = ((1.0 - t) * theta).sin() / sin_t;
+    let w1 = (t * theta).sin() / sin_t;
+    canonical_quat([
+        a[0] * w0 + b[0] * w1,
+        a[1] * w0 + b[1] * w1,
+        a[2] * w0 + b[2] * w1,
+        a[3] * w0 + b[3] * w1,
+    ])
+}
+
+/// One authored keyframe from the 3D FK Pose Studio timeline.
+#[derive(Debug, Clone)]
+pub struct FkAnimKeyframe {
+    pub frame: usize,
+    pub bones: Vec<(u32, [f32; 3], f32, f32)>,
+}
+
+/// Compile a multi-keyframe 3D FK animation timeline into a real add-on `.zcd`.
+pub fn compile_fk_anim_zcd(
+    dict_name: &str,
+    clip_name: &str,
+    fps: f32,
+    total_frames: usize,
+    keyframes: &[FkAnimKeyframe],
+) -> StudioResult<Vec<u8>> {
+    if keyframes.is_empty() {
+        return Err(StudioError::invalid_format("at least one keyframe is required"));
+    }
+    if !fps.is_finite() || fps <= 0.0 || fps > 120.0 {
+        return Err(StudioError::invalid_format("fps must be between 1 and 120"));
+    }
+    let frames = total_frames.clamp(2, 600);
+    let mut sorted = keyframes.to_vec();
+    sorted.sort_by_key(|k| k.frame);
+    // Validate finite inputs and collect every bone touched across any keyframe.
+    let mut active_rot_bones: Vec<u32> = Vec::new();
+    let mut active_scale_bones: Vec<u32> = Vec::new();
+    for kf in &sorted {
+        for &(bone_id, rot_deg, scale, weight) in &kf.bones {
+            if !rot_deg.iter().all(|v| v.is_finite()) || !scale.is_finite() || !weight.is_finite() {
+                return Err(StudioError::invalid_format("keyframe values must be finite"));
+            }
+            if rot_deg.iter().any(|v| v.abs() > 1e-4)
+                && weight > 1e-4
+                && !active_rot_bones.contains(&bone_id)
+            {
+                active_rot_bones.push(bone_id);
+            }
+            if (scale - 1.0).abs() > 1e-4
+                && weight > 1e-4
+                && !active_scale_bones.contains(&bone_id)
+            {
+                active_scale_bones.push(bone_id);
+            }
+        }
+    }
+
+    let bone_at = |kf: &FkAnimKeyframe, id: u32| -> ([f64; 4], f64) {
+        if let Some(&(_, rot, scale, weight)) = kf.bones.iter().find(|b| b.0 == id) {
+            (
+                bone_rot_quat(rot, weight),
+                1.0 + (scale as f64 - 1.0) * (weight as f64),
+            )
+        } else {
+            ([0.0, 0.0, 0.0, 1.0], 1.0)
+        }
+    };
+
+    let sample_frame = |f: usize, id: u32| -> ([f64; 4], f64) {
+        if sorted.len() == 1 || f <= sorted[0].frame {
+            return bone_at(&sorted[0], id);
+        }
+        if f >= sorted[sorted.len() - 1].frame {
+            return bone_at(&sorted[sorted.len() - 1], id);
+        }
+        for w in sorted.windows(2) {
+            if f >= w[0].frame && f <= w[1].frame {
+                let span = (w[1].frame - w[0].frame).max(1) as f64;
+                let t = (f - w[0].frame) as f64 / span;
+                let (q0, s0) = bone_at(&w[0], id);
+                let (q1, s1) = bone_at(&w[1], id);
+                return (slerp_quat(q0, q1, t), s0 + (s1 - s0) * t);
+            }
+        }
+        bone_at(&sorted[0], id)
+    };
+
+    let mut tracks = Vec::new();
+    for bone_id in active_rot_bones {
+        let keys: Vec<serde_json::Value> = (0..frames)
+            .map(|f| serde_json::json!(sample_frame(f, bone_id).0))
+            .collect();
+        tracks.push(VanimTrackSpec {
+            bone: serde_json::json!(bone_id),
+            kind: "boneRotation".into(),
+            keyframes: keys,
+        });
+    }
+    for bone_id in active_scale_bones {
+        let keys: Vec<serde_json::Value> = (0..frames)
+            .map(|f| {
+                let s = sample_frame(f, bone_id).1;
+                serde_json::json!([s, s, s])
+            })
+            .collect();
+        tracks.push(VanimTrackSpec {
+            bone: serde_json::json!(bone_id),
+            kind: "boneScale".into(),
+            keyframes: keys,
+        });
+    }
+
+    let spec = VanimSpec {
+        dict: dict_name.to_string(),
+        fps,
+        clips: vec![VanimClipSpec {
+            name: clip_name.to_string(),
+            fps: Some(fps),
+            frames: Some(frames),
+            root_space: "relative".into(),
+            tracks,
+        }],
+    };
+    compile_vanim_spec(&spec)
+}
+
 /// Compile 3D FK Pose bone overrides directly into a ready-to-stream add-on `.zcd`.
 pub fn compile_fk_pose_zcd(
     dict_name: &str,
     clip_name: &str,
     bones: &[(u32, [f32; 3], f32, f32)],
 ) -> StudioResult<Vec<u8>> {
-    let mut tracks = Vec::new();
-    for &(bone_id, rot_deg, scale, weight) in bones {
-        if !rot_deg.iter().all(|v| v.is_finite()) || !scale.is_finite() || !weight.is_finite() {
-            return Err(StudioError::invalid_format("pose values must be finite"));
-        }
-        let has_rot = rot_deg.iter().any(|v| v.abs() > 1e-4) && weight > 1e-4;
-        let has_scale = (scale - 1.0).abs() > 1e-4 && weight > 1e-4;
-        if has_rot {
-            let [rx, ry, rz] = rot_deg.map(|v| (v as f64) * std::f64::consts::PI / 360.0);
-            let qz = [0.0, 0.0, rz.sin(), rz.cos()];
-            let qy = [0.0, ry.sin(), 0.0, ry.cos()];
-            let qx = [rx.sin(), 0.0, 0.0, rx.cos()];
-            let q = canonical_quat(qmul(qmul(qz, qy), qx));
-            let angle = q[3].clamp(-1.0, 1.0).acos();
-            let s = angle.sin();
-            let weighted = if s < 1e-8 {
-                [0.0, 0.0, 0.0, 1.0]
-            } else {
-                let k = (angle * weight as f64).sin() / s;
-                canonical_quat([q[0] * k, q[1] * k, q[2] * k, (angle * weight as f64).cos()])
-            };
-            tracks.push(VanimTrackSpec {
-                bone: serde_json::json!(bone_id),
-                kind: "boneRotation".into(),
-                keyframes: vec![serde_json::json!(weighted), serde_json::json!(weighted)],
-            });
-        }
-        if has_scale {
-            let eff = 1.0 + (scale as f64 - 1.0) * (weight as f64);
-            tracks.push(VanimTrackSpec {
-                bone: serde_json::json!(bone_id),
-                kind: "boneScale".into(),
-                keyframes: vec![
-                    serde_json::json!([eff, eff, eff]),
-                    serde_json::json!([eff, eff, eff]),
-                ],
-            });
-        }
-    }
-    let spec = VanimSpec {
-        dict: dict_name.to_string(),
-        fps: 30.0,
-        clips: vec![VanimClipSpec {
-            name: clip_name.to_string(),
-            fps: Some(30.0),
-            frames: Some(30),
-            root_space: "relative".into(),
-            tracks,
+    compile_fk_anim_zcd(
+        dict_name,
+        clip_name,
+        30.0,
+        30,
+        &[FkAnimKeyframe {
+            frame: 0,
+            bones: bones.to_vec(),
         }],
-    };
-    compile_vanim_spec(&spec)
+    )
 }
 
 #[cfg(test)]

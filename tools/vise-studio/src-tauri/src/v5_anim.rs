@@ -190,6 +190,12 @@ pub struct FkBoneOverrideDto {
     pub scale: f32,
     pub weight: f32,
 }
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FkKeyframeDto {
+    pub frame: usize,
+    pub bones: Vec<FkBoneOverrideDto>,
+}
 
 fn scan_archive(
     session: &v3::RpfSession,
@@ -1828,14 +1834,39 @@ pub fn studio_stage_local_addon_anim(
 fn compile_pose_zcd_bytes(
     name: &str,
     bones: &[FkBoneOverrideDto],
+    fps: Option<f32>,
+    total_frames: Option<usize>,
+    keyframes: Option<&[FkKeyframeDto]>,
 ) -> Result<(String, Vec<u8>), String> {
     let stem = safe_anim_stem(name, "custom_pose");
-    let tuple_bones: Vec<(u32, [f32; 3], f32, f32)> = bones
-        .iter()
-        .map(|b| (b.bone_id, b.rot_deg, b.scale, b.weight))
-        .collect();
-    let bytes = vise_clip::compile_fk_pose_zcd(&stem, &stem, &tuple_bones)
-        .map_err(|e| e.to_string())?;
+    let bytes = if let Some(kfs) = keyframes.filter(|k| !k.is_empty()) {
+        let converted: Vec<vise_clip::FkAnimKeyframe> = kfs
+            .iter()
+            .map(|kf| vise_clip::FkAnimKeyframe {
+                frame: kf.frame,
+                bones: kf
+                    .bones
+                    .iter()
+                    .map(|b| (b.bone_id, b.rot_deg, b.scale, b.weight))
+                    .collect(),
+            })
+            .collect();
+        vise_clip::compile_fk_anim_zcd(
+            &stem,
+            &stem,
+            fps.unwrap_or(30.0),
+            total_frames.unwrap_or(30),
+            &converted,
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        let tuple_bones: Vec<(u32, [f32; 3], f32, f32)> = bones
+            .iter()
+            .map(|b| (b.bone_id, b.rot_deg, b.scale, b.weight))
+            .collect();
+        vise_clip::compile_fk_pose_zcd(&stem, &stem, &tuple_bones)
+            .map_err(|e| e.to_string())?
+    };
     vise_clip::inspect_zcd(&bytes, &stem).map_err(|e| e.to_string())?;
     Ok((format!("{stem}.zcd"), bytes))
 }
@@ -1843,10 +1874,14 @@ fn compile_pose_zcd_bytes(
 pub fn studio_export_zcd_from_pose(
     name: String,
     bones: Vec<FkBoneOverrideDto>,
+    fps: Option<f32>,
+    total_frames: Option<usize>,
+    keyframes: Option<Vec<FkKeyframeDto>>,
 ) -> Result<AnimFileExportDto, String> {
-    let (filename, bytes) = compile_pose_zcd_bytes(&name, &bones)?;
+    let (filename, bytes) =
+        compile_pose_zcd_bytes(&name, &bones, fps, total_frames, keyframes.as_deref())?;
     let Some(dest) = crate::commands::save_dialog(
-        "Export Custom Pose Clip Dictionary (.zcd)",
+        "Export Custom Animation Clip Dictionary (.zcd)",
         &filename,
         "Clip Dictionary (.zcd)",
         "zcd",
@@ -1869,9 +1904,12 @@ pub fn studio_export_zcd_from_pose(
 fn stage_addon_zcd_from_pose(
     name: &str,
     bones: &[FkBoneOverrideDto],
+    fps: Option<f32>,
+    total_frames: Option<usize>,
+    keyframes: Option<&[FkKeyframeDto]>,
     state: &StudioState,
 ) -> Result<StagedChangeDto, String> {
-    let (filename, bytes) = compile_pose_zcd_bytes(name, bones)?;
+    let (filename, bytes) = compile_pose_zcd_bytes(name, bones, fps, total_frames, keyframes)?;
     let rel_path = format!("stream/addon/{filename}");
     static NEXT_POSE_ZCD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     v3::stage_push(
@@ -1885,7 +1923,7 @@ fn stage_addon_zcd_from_pose(
             kind: "anim".into(),
             title: format!("Add-on {filename}"),
             target: rel_path.clone(),
-            source: "3D FK Pose Studio (non-replacing add-on)".into(),
+            source: "3D FK Anim Studio (non-replacing add-on)".into(),
             size_bytes: bytes.len() as u64,
             rel_path,
             bytes,
@@ -1897,9 +1935,12 @@ fn stage_addon_zcd_from_pose(
 pub fn studio_stage_addon_zcd_from_pose(
     name: String,
     bones: Vec<FkBoneOverrideDto>,
+    fps: Option<f32>,
+    total_frames: Option<usize>,
+    keyframes: Option<Vec<FkKeyframeDto>>,
     state: tauri::State<'_, StudioState>,
 ) -> Result<StagedChangeDto, String> {
-    stage_addon_zcd_from_pose(&name, &bones, &state)
+    stage_addon_zcd_from_pose(&name, &bones, fps, total_frames, keyframes.as_deref(), &state)
 }
 fn stage_graph(graph: AnimGraphDto, state: &StudioState) -> Result<StagedChangeDto, String> {
     let export = export_graph(graph)?;
@@ -2753,6 +2794,28 @@ mod tests {
                 scale: 1.0,
                 weight: 1.0,
             }],
+            Some(30.0),
+            Some(45),
+            Some(&[
+                FkKeyframeDto {
+                    frame: 0,
+                    bones: vec![FkBoneOverrideDto {
+                        bone_id: 40269,
+                        rot_deg: [0.0, 10.0, 0.0],
+                        scale: 1.0,
+                        weight: 1.0,
+                    }],
+                },
+                FkKeyframeDto {
+                    frame: 44,
+                    bones: vec![FkBoneOverrideDto {
+                        bone_id: 40269,
+                        rot_deg: [0.0, 65.0, -25.0],
+                        scale: 1.0,
+                        weight: 1.0,
+                    }],
+                },
+            ]),
             &state,
         )
         .unwrap();

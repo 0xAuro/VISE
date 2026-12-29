@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT. Z-up FK; rest offsets are a schematic ped rig in metres.
+// SPDX-License-Identifier: MIT. Z-up FK with multi-keyframe animation timeline & .zcd compiler.
 import { el, button, copy } from "./ui.js";
 export const pedBones = [
   ["SKEL_ROOT", 0, -1, [0, 0, 0]],
@@ -46,29 +46,41 @@ function quaternion(b) {
         Math.cos(angle * b.weight),
       ];
 }
+function blankBones() {
+  return pedBones.map((b) => ({
+    boneId: b[1],
+    rotDeg: [0, 0, 0],
+    scale: 1,
+    weight: 1,
+  }));
+}
 export function mountPose(ctx, host, inspector, life) {
   const list = el("div", "fk-bones pane-scroll"),
     center = el("div", "fk-center"),
     tools = el("div", "anim-toolbar"),
     surface = el("div", "fk-surface"),
     canvas = el("canvas", "fk-canvas"),
+    timeline = el("div", "fk-timeline"),
     preview = el("pre", "fk-luau"),
     message = el(
       "p",
       "muted",
-      "Drag to orbit · Click a joint or bone to select",
+      "Drag to orbit · Click a joint or bone to select · Keyframes export as animated add-on .zcd",
     ),
     name = el("input");
   canvas.setAttribute("aria-label", "Interactive 3D ped skeleton");
   name.value = "fk_pose";
   name.setAttribute("aria-label", "Pose script name");
   name.maxLength = 80;
-  const bones = pedBones.map((b) => ({
-    boneId: b[1],
-    rotDeg: [0, 0, 0],
-    scale: 1,
-    weight: 1,
-  }));
+
+  let bones = blankBones();
+  let totalFrames = 45,
+    fps = 30,
+    currentFrame = 0,
+    playing = false,
+    playLast = 0,
+    playRaf = 0;
+  let keyframes = [{ frame: 0, bones: structuredClone(bones) }];
   let selected = 8,
     yaw = 0.3,
     elevation = 0.12,
@@ -77,6 +89,53 @@ export function mountPose(ctx, host, inspector, life) {
     positions = [],
     revision = 0;
   const safe = (fn) => () => ctx.run(fn);
+
+  function saveCurrentKeyframe() {
+    const f = Math.round(currentFrame);
+    const existing = keyframes.find((k) => k.frame === f);
+    if (existing) existing.bones = structuredClone(bones);
+    else {
+      keyframes.push({ frame: f, bones: structuredClone(bones) });
+      keyframes.sort((a, b) => a.frame - b.frame);
+    }
+    renderTimeline();
+  }
+  function sampleFrame(frameVal) {
+    if (!keyframes.length) return blankBones();
+    if (keyframes.length === 1 || frameVal <= keyframes[0].frame)
+      return structuredClone(keyframes[0].bones);
+    const last = keyframes[keyframes.length - 1];
+    if (frameVal >= last.frame) return structuredClone(last.bones);
+    for (let i = 0; i < keyframes.length - 1; i++) {
+      const a = keyframes[i],
+        b = keyframes[i + 1];
+      if (frameVal >= a.frame && frameVal <= b.frame) {
+        const t = (frameVal - a.frame) / Math.max(1, b.frame - a.frame);
+        return a.bones.map((ba, idx) => {
+          const bb = b.bones[idx] || ba;
+          return {
+            boneId: ba.boneId,
+            rotDeg: [0, 1, 2].map(
+              (c) => ba.rotDeg[c] + (bb.rotDeg[c] - ba.rotDeg[c]) * t,
+            ),
+            scale: ba.scale + (bb.scale - ba.scale) * t,
+            weight: ba.weight + (bb.weight - ba.weight) * t,
+          };
+        });
+      }
+    }
+    return structuredClone(keyframes[0].bones);
+  }
+  function seekFrame(f) {
+    currentFrame = Math.max(0, Math.min(totalFrames - 1, Math.round(f)));
+    bones = sampleFrame(currentFrame);
+    scrubber.value = String(currentFrame);
+    frameReadout.textContent = `Frame ${currentFrame}/${totalFrames - 1} · ${keyframes.length} keys`;
+    inspect();
+    draw();
+    ctx.run(generate);
+  }
+
   async function build() {
     return ctx.invoke("studio_build_fk_pose_luau", {
       bones: structuredClone(bones),
@@ -88,33 +147,139 @@ export function mountPose(ctx, host, inspector, life) {
     if (life.alive && id === revision) preview.textContent = code;
   }
   function changed() {
+    saveCurrentKeyframe();
     draw();
     ctx.run(generate);
   }
   function preset(label) {
-    for (const b of bones) {
-      b.rotDeg = [0, 0, 0];
-      b.scale = b.weight = 1;
+    playing = false;
+    playBtn.textContent = "Play";
+    playBtn.setAttribute("aria-pressed", "false");
+    const make = (mut) => {
+      const b = blankBones();
+      mut(b);
+      return b;
+    };
+    if (label === "Reset T-Pose") {
+      totalFrames = 30;
+      keyframes = [{ frame: 0, bones: blankBones() }];
+    } else if (label === "Wave") {
+      totalFrames = 60;
+      keyframes = [
+        {
+          frame: 0,
+          bones: make((b) => {
+            b[11].rotDeg = [0, 25, 0];
+            b[12].rotDeg = [0, 100, -15];
+          }),
+        },
+        {
+          frame: 20,
+          bones: make((b) => {
+            b[11].rotDeg = [0, 30, 10];
+            b[12].rotDeg = [0, 105, 25];
+            b[13].rotDeg = [0, 0, 20];
+          }),
+        },
+        {
+          frame: 40,
+          bones: make((b) => {
+            b[11].rotDeg = [0, 25, -8];
+            b[12].rotDeg = [0, 95, -25];
+            b[13].rotDeg = [0, 0, -20];
+          }),
+        },
+        {
+          frame: 59,
+          bones: make((b) => {
+            b[11].rotDeg = [0, 25, 0];
+            b[12].rotDeg = [0, 100, -15];
+          }),
+        },
+      ];
+    } else if (label === "Hands Up") {
+      totalFrames = 30;
+      keyframes = [
+        {
+          frame: 0,
+          bones: make((b) => {
+            b[8].rotDeg = [0, -80, 0];
+            b[11].rotDeg = [0, 80, 0];
+          }),
+        },
+      ];
+    } else if (label === "Salute") {
+      totalFrames = 45;
+      keyframes = [
+        {
+          frame: 0,
+          bones: make((b) => {
+            b[11].rotDeg = [0, 45, -25];
+            b[12].rotDeg = [0, 100, -45];
+          }),
+        },
+        {
+          frame: 24,
+          bones: make((b) => {
+            b[11].rotDeg = [0, 48, -28];
+            b[12].rotDeg = [0, 106, -50];
+            b[13].rotDeg = [0, 0, -10];
+          }),
+        },
+        {
+          frame: 44,
+          bones: make((b) => {
+            b[11].rotDeg = [0, 45, -25];
+            b[12].rotDeg = [0, 100, -45];
+          }),
+        },
+      ];
     }
-    if (label === "Wave") {
-      bones[11].rotDeg = [0, 25, 0];
-      bones[12].rotDeg = [0, 100, 0];
-    }
-    if (label === "Hands Up") {
-      bones[8].rotDeg = [0, -80, 0];
-      bones[11].rotDeg = [0, 80, 0];
-    }
-    if (label === "Salute") {
-      bones[11].rotDeg = [0, 45, -25];
-      bones[12].rotDeg = [0, 100, -45];
-    }
+    scrubber.max = String(totalFrames - 1);
+    currentFrame = 0;
+    bones = structuredClone(keyframes[0].bones);
+    renderTimeline();
     inspect();
-    changed();
+    draw();
+    ctx.run(generate);
   }
+
   for (const label of ["Reset T-Pose", "Wave", "Hands Up", "Salute"])
     tools.append(button(label, () => preset(label)));
   tools.append(
+    el("span", "anim-sep"),
     name,
+    button(
+      "Export .zcd",
+      safe(async () => {
+        const res = await ctx.invoke("studio_export_zcd_from_pose", {
+          name: name.value,
+          bones: structuredClone(bones),
+          fps,
+          totalFrames,
+          keyframes: structuredClone(keyframes),
+        });
+        if (life.alive && res.saved)
+          message.textContent = `Exported add-on ${res.filename} (${res.byteSize} bytes · ${keyframes.length} keys)`;
+      }),
+    ),
+    button(
+      "Stage Add-on .zcd",
+      safe(async () => {
+        const staged = await ctx.invoke("studio_stage_addon_zcd_from_pose", {
+          name: name.value,
+          bones: structuredClone(bones),
+          fps,
+          totalFrames,
+          keyframes: structuredClone(keyframes),
+        });
+        await ctx.refreshStaged();
+        if (life.alive)
+          message.textContent = `Non-replacing add-on ${staged.target} staged (${keyframes.length} keys)`;
+      }),
+      "accent",
+    ),
+    el("span", "anim-sep"),
     button(
       "Push Live",
       safe(async () => {
@@ -133,30 +298,6 @@ export function mountPose(ctx, host, inspector, life) {
       safe(async () => copy(await build())),
     ),
     button(
-      "Export .zcd",
-      safe(async () => {
-        const res = await ctx.invoke("studio_export_zcd_from_pose", {
-          name: name.value,
-          bones: structuredClone(bones),
-        });
-        if (life.alive && res.saved)
-          message.textContent = `Exported add-on ${res.filename} (${res.byteSize} bytes)`;
-      }),
-    ),
-    button(
-      "Stage Add-on .zcd",
-      safe(async () => {
-        const staged = await ctx.invoke("studio_stage_addon_zcd_from_pose", {
-          name: name.value,
-          bones: structuredClone(bones),
-        });
-        await ctx.refreshStaged();
-        if (life.alive)
-          message.textContent = `Non-replacing add-on ${staged.target} staged`;
-      }),
-      "accent",
-    ),
-    button(
       "Stage Pose Script",
       safe(async () => {
         await ctx.invoke("studio_stage_fk_pose", {
@@ -169,8 +310,74 @@ export function mountPose(ctx, host, inspector, life) {
       }),
     ),
   );
+
+  // Keyframe Timeline bar
+  const playBtn = button("Play", () => {
+      playing = !playing;
+      playBtn.textContent = playing ? "Pause" : "Play";
+      playBtn.setAttribute("aria-pressed", String(playing));
+      playLast = performance.now();
+    }),
+    addKeyBtn = button("+ Keyframe", () => {
+      saveCurrentKeyframe();
+      ctx.toast(`Saved keyframe at frame ${Math.round(currentFrame)}`);
+    }),
+    delKeyBtn = button("Delete Key", () => {
+      if (keyframes.length <= 1) return;
+      const f = Math.round(currentFrame);
+      keyframes = keyframes.filter((k) => k.frame !== f);
+      if (!keyframes.length)
+        keyframes = [{ frame: 0, bones: structuredClone(bones) }];
+      bones = sampleFrame(currentFrame);
+      renderTimeline();
+      inspect();
+      draw();
+    }),
+    scrubber = el("input"),
+    frameReadout = el("span", "mono muted"),
+    keyTrack = el("div", "fk-key-pills");
+  scrubber.type = "range";
+  scrubber.min = "0";
+  scrubber.max = String(totalFrames - 1);
+  scrubber.value = "0";
+  scrubber.setAttribute("aria-label", "Animation frame scrubber");
+  scrubber.oninput = () => {
+    playing = false;
+    playBtn.textContent = "Play";
+    playBtn.setAttribute("aria-pressed", "false");
+    seekFrame(Number(scrubber.value));
+  };
+  timeline.append(playBtn, addKeyBtn, delKeyBtn, scrubber, frameReadout, keyTrack);
+  function renderTimeline() {
+    frameReadout.textContent = `Frame ${Math.round(currentFrame)}/${totalFrames - 1} · ${keyframes.length} keys`;
+    keyTrack.replaceChildren();
+    for (const kf of keyframes) {
+      const pill = button(`f${kf.frame}`, () => seekFrame(kf.frame), "fk-key-pill");
+      pill.classList.toggle("active", kf.frame === Math.round(currentFrame));
+      keyTrack.append(pill);
+    }
+  }
+  renderTimeline();
+
+  function tickPlay(now) {
+    if (!life.alive) return;
+    if (playing && !host.hidden) {
+      const dt = Math.min(0.1, (now - (playLast || now)) / 1000);
+      playLast = now;
+      currentFrame = (currentFrame + dt * fps) % totalFrames;
+      bones = sampleFrame(currentFrame);
+      scrubber.value = String(Math.round(currentFrame));
+      frameReadout.textContent = `Frame ${Math.round(currentFrame)}/${totalFrames - 1} · ${keyframes.length} keys`;
+      draw();
+    } else {
+      playLast = now;
+    }
+    playRaf = requestAnimationFrame(tickPlay);
+  }
+  playRaf = requestAnimationFrame(tickPlay);
+
   surface.append(canvas);
-  center.append(tools, surface, message, preview);
+  center.append(tools, surface, timeline, message, preview);
   host.append(list, center);
   const rows = pedBones.map((b, i) => {
     const row = button(b[0], () => select(i), "model-row");
@@ -194,7 +401,7 @@ export function mountPose(ctx, host, inspector, life) {
       el(
         "p",
         "muted",
-        `Bone ID ${bones[selected].boneId} · local rotation, Z-up`,
+        `Bone ID ${bones[selected].boneId} · Frame ${Math.round(currentFrame)}/${totalFrames - 1}`,
       ),
     );
     for (const [label, axis, min, max, step] of [
@@ -212,7 +419,7 @@ export function mountPose(ctx, host, inspector, life) {
       input.min = min;
       input.max = max;
       input.step = step;
-      input.value = typeof axis === "number" ? b.rotDeg[axis] : b[axis];
+      input.value = typeof axis === "number" ? Math.round(b.rotDeg[axis]) : b[axis];
       output.value = input.value + (typeof axis === "number" ? "°" : "");
       input.setAttribute("aria-label", label);
       input.oninput = () => {
@@ -226,10 +433,17 @@ export function mountPose(ctx, host, inspector, life) {
       inspector.append(row);
     }
     inspector.append(
+      button("Reset Bone", () => {
+        bones[selected].rotDeg = [0, 0, 0];
+        bones[selected].scale = 1;
+        bones[selected].weight = 1;
+        inspect();
+        changed();
+      }),
       el(
         "p",
         "muted",
-        "Schematic rest proportions with GTA ped bone IDs. Rotations and scale propagate to descendants.",
+        "Move the timeline scrubber and adjust bones to add keyframes. Export .zcd compiles all frames with smooth slerp interpolation.",
       ),
     );
   }
@@ -292,7 +506,6 @@ export function mountPose(ctx, host, inspector, life) {
       g.lineTo(...projected[i].slice(0, 2));
       g.stroke();
     }
-    // Local axes make leaf rotations visible as well as the FK chain.
     for (let i = 0; i < transforms.length; i++) {
       const t = transforms[i],
         endpoint = project(
@@ -382,6 +595,8 @@ export function mountPose(ctx, host, inspector, life) {
   observer.observe(surface);
   life.add(() => {
     ++revision;
+    playing = false;
+    cancelAnimationFrame(playRaf);
     observer.disconnect();
   });
   return {

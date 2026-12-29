@@ -20,8 +20,8 @@ pub use mrf_write::{
 pub use pose::{build_fk_pose_luau, build_fk_pose_luau_checked};
 pub use zcd::{inspect_zcd, ClipDetail, ClipInspect};
 pub use zcd_write::{
-    compile_fk_pose_zcd, compile_vanim_json, compile_vanim_spec, VanimClipSpec, VanimSpec,
-    VanimTrackSpec,
+    compile_fk_anim_zcd, compile_fk_pose_zcd, compile_vanim_json, compile_vanim_spec,
+    FkAnimKeyframe, VanimClipSpec, VanimSpec, VanimTrackSpec,
 };
 
 pub use vise_rsc8;

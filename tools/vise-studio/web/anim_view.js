@@ -203,10 +203,13 @@ export function mount(ctx, options = {}) {
   toolbar.append(
     add,
     importBtn,
+    el("span", "anim-sep"),
     exportMrfBtn,
     stageAddonBtn,
+    el("span", "anim-sep"),
     simulate,
     liveBtn,
+    el("span", "anim-sep"),
     button("Export Luau", safe(exportGraph)),
     button("Stage into Mod", safe(stageGraph)),
     button("Frame Graph", frameGraph),
@@ -514,6 +517,15 @@ export function mount(ctx, options = {}) {
       stage.setPointerCapture(e.pointerId);
     }
   });
+  life.on(stage, "dblclick", (e) => {
+    if (e.target !== stage && e.target !== world && e.target !== cards) return;
+    const rect = stage.getBoundingClientRect();
+    const s = addState();
+    s.x = Math.max(0, Math.round((e.clientX - rect.left - pan[0]) / zoom - 100));
+    s.y = Math.max(0, Math.round((e.clientY - rect.top - pan[1]) / zoom - 48));
+    draw();
+    inspect();
+  });
   life.on(
     stage,
     "wheel",
@@ -592,14 +604,54 @@ export function mount(ctx, options = {}) {
           : null;
     if (!obj) {
       inspector.append(
-        el("h2", "", "Build a motion"),
+        el("h2", "", graph.name || "MoVE v19 Graph"),
         el(
           "p",
           "muted",
-          "Select a state or transition to edit it. Open a dictionary to use a clip, or start with a preset.",
+          `${graph.states.length} states · ${graph.transitions.length} transitions · ${graph.signals.length} signals. Click any node/wire to edit, or double-click the canvas to add a state.`,
         ),
       );
       field(inspector, graph, "name", "Graph name");
+      const quick = el("div", "mrf-meta-box");
+      quick.append(
+        button("Export .mrf", safe(exportMrf)),
+        button("Stage Add-on .mrf", safe(stageAddonMrf), "accent"),
+      );
+      inspector.append(quick);
+      if (graph.states.length) {
+        inspector.append(el("h3", "", "States"));
+        const stateList = el("div", "mrf-overview-list");
+        for (const s of graph.states) {
+          const row = button(
+            s.label,
+            () => {
+              selection = { kind: "state", id: s.id };
+              draw();
+              inspect();
+            },
+            "model-row",
+          );
+          row.title = s.leafInfo || s.rawHash || s.id;
+          stateList.append(row);
+        }
+        inspector.append(stateList);
+      }
+      if (graph.signals.length) {
+        inspector.append(el("h3", "", `Signals (${graph.signals.length})`));
+        const sigs = el("div", "mrf-meta-box");
+        for (const sig of graph.signals.slice(0, 12)) {
+          const pill = button(
+            `${sig.name} (${sig.kind})`,
+            () => {
+              library = "Signals";
+              ctx.run(renderLibrary);
+            },
+            "pill",
+          );
+          sigs.append(pill);
+        }
+        inspector.append(sigs);
+      }
       liveTools();
       return;
     }
@@ -960,7 +1012,14 @@ export function mount(ctx, options = {}) {
       const ext = (a.ext || a.name.split(".").pop() || "").toLowerCase();
       row.title = `${a.name} · ${a.archiveLabel}`;
       row.dataset.ext = ext.toUpperCase();
+      row.dataset.assetKey = `${a.name}:${a.entryIndex ?? a.path ?? ""}`;
       row.classList.toggle("is-mrf", ext === "mrf");
+      row.classList.toggle(
+        "selected",
+        !!lastOpenedAsset &&
+          lastOpenedAsset.name === a.name &&
+          lastOpenedAsset.entryIndex === a.entryIndex,
+      );
       row.append(el("span", "anim-asset-name", a.name));
       left.append(row);
     }
@@ -979,6 +1038,10 @@ export function mount(ctx, options = {}) {
   async function openAsset(a) {
     const id = ++assetSeq;
     lastOpenedAsset = a;
+    const matchKey = `${a.name}:${a.entryIndex ?? a.path ?? ""}`;
+    left
+      .querySelectorAll(".anim-asset-row")
+      .forEach((r) => r.classList.toggle("selected", r.dataset.assetKey === matchKey));
     const kind = a.ext || a.name.split(".").pop();
     const d =
       kind === "vanim"
