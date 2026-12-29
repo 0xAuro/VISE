@@ -28,28 +28,26 @@ export function mount(ctx) {
       ),
     );
   const grid = el("div", "action-grid");
-  const route = (v) => (unlocked ? ctx.show(v) : ctx.run(ctx.pickFolder));
+  const route = (v, o = {}) =>
+    unlocked ? ctx.show(v, o) : ctx.run(ctx.pickFolder);
   const cards = [
     [
       "model",
-      "Vehicles",
-      "Find your car by name. Tune handling, attach parts, or align a replacement.",
+      "Vehicles & 3D Models",
+      "Find cars by real name, swap parts on parent bones, tune handling, or browse weapons, peds & props.",
       "Open Vehicles",
       () => route("vehicles"),
+      [
+        ["Open Weapons", () => route("models", { category: "weapons" })],
+        ["All Models", () => route("models")],
+      ],
     ],
     [
       "meta",
       "Animations",
-      "Build animation states, connect transitions, and test signals live.",
+      "Edit MoVE v19 state machines, pose 3D FK skeletons, inspect .zcd clip dicts, and export Luau.",
       "Open Animations",
       () => route("animations"),
-    ],
-    [
-      "model",
-      "Browse & Edit 3D Models",
-      "View GTA VI vehicles, peds, props & weapons in 3D. Export to Blender or swap in your own .glb.",
-      "Open 3D Models",
-      () => route("models"),
     ],
     [
       "texture",
@@ -73,11 +71,12 @@ export function mount(ctx) {
       () => route("staged"),
     ],
   ];
-  for (const [kind, title, desc, label, fn] of cards) {
+  for (const [kind, title, desc, label, fn, extra = []] of cards) {
     const card = el("article", "action-card");
     card.append(icon(kind), el("h2", "", title), el("p", "", desc));
     const actions = el("div", "card-actions");
     actions.append(button(label, fn, "accent"));
+    for (const [eLabel, eFn] of extra) actions.append(button(eLabel, eFn));
     if (kind === "folder")
       actions.append(
         button("Open .glb / .obj", () => ctx.run(ctx.pickModel)),

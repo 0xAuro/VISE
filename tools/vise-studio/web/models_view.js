@@ -34,7 +34,7 @@ export function mount(ctx, options = {}) {
     loadSeq = 0,
     offset = 0,
     total = 0,
-    category = "all",
+    category = (options.category || "all").toLowerCase(),
     timer,
     selected = null;
   search.placeholder = "Search models or hashes";
@@ -59,21 +59,27 @@ export function mount(ctx, options = {}) {
     })(),
     button("Open Local .glb/.obj", () => ctx.run(ctx.pickModel)),
   );
-  for (const c of ["All", "Vehicles", "Peds", "Props", "Weapons", "World"]) {
+  for (const c of ["All", "Vehicles", "Weapons", "Peds", "Props", "World"]) {
+    const key = c.toLowerCase();
     const b = button(c, () => {
-      category = c.toLowerCase();
+      if (key === "vehicles") {
+        ctx.show("vehicles");
+        return;
+      }
+      category = key;
       namedToggle.hidden = !["weapons", "peds"].includes(category);
       offset = 0;
+      selected = null;
       pills
         .querySelectorAll("button")
         .forEach((n) => n.classList.toggle("active", n === b));
       life.ready = load();
     });
-    b.dataset.category = c.toLowerCase();
-    namedToggle.hidden = !["weapons", "peds"].includes(category);
-    b.classList.toggle("active", c === "All");
+    b.dataset.category = key;
+    b.classList.toggle("active", key === category);
     pills.append(b);
   }
+  namedToggle.hidden = !["weapons", "peds"].includes(category);
   rail.append(head, list, pager);
   root.append(rail, viewport);
   ctx.stage.append(root);

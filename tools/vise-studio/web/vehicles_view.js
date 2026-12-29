@@ -9,6 +9,7 @@ export function mount(ctx) {
     rail = el("section", "catalog"),
     head = el("div", "catalog-head"),
     search = el("input"),
+    pills = el("div", "filter-pills"),
     classes = el("select"),
     list = el("div", "model-list pane-scroll"),
     pager = el("div", "catalog-pager"),
@@ -16,10 +17,20 @@ export function mount(ctx) {
   search.placeholder = "Comet, Banshee, comet7…";
   search.setAttribute("aria-label", "Search vehicles");
   classes.setAttribute("aria-label", "Vehicle class");
+  for (const c of ["All", "Vehicles", "Weapons", "Peds", "Props", "World"]) {
+    const key = c.toLowerCase();
+    const b = button(c, () => {
+      if (key !== "vehicles") ctx.show("models", { category: key });
+    });
+    b.dataset.category = key;
+    b.classList.toggle("active", key === "vehicles");
+    pills.append(b);
+  }
   head.append(
-    el("div", "eyebrow", "VEHICLE WORKBENCH"),
-    el("h2", "", "Find your vehicle"),
+    el("div", "eyebrow", "3D MODELS · VEHICLES"),
+    el("h2", "", "Vehicle workbench"),
     search,
+    pills,
     classes,
   );
   rail.append(head, list, pager);

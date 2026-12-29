@@ -27,7 +27,6 @@ let current,
   toastTimer;
 const destinations = [
   ["home", "Home", "folder"],
-  ["vehicles", "Vehicles", "model"],
   ["models", "Models", "model"],
   ["animations", "Animations", "meta"],
   ["textures", "Textures", "texture"],
@@ -162,7 +161,7 @@ async function show(view = "home", options = {}) {
   current = null;
   $("#stage").replaceChildren();
   inspect(null);
-  state.view = view;
+  state.view = view === "vehicles" ? "models" : view;
   nav();
   const ctx = {
     state,
@@ -191,8 +190,13 @@ async function show(view = "home", options = {}) {
     log(
       preview
         ? "Browser preview \u00b7 Synthetic assets \u00b7 " +
-            destinations.find((d) => d[0] === view)?.[1]
-        : "Ready \u00b7 " + destinations.find((d) => d[0] === view)?.[1],
+            (view === "vehicles"
+              ? "Vehicles"
+              : destinations.find((d) => d[0] === state.view)?.[1])
+        : "Ready \u00b7 " +
+            (view === "vehicles"
+              ? "Vehicles"
+              : destinations.find((d) => d[0] === state.view)?.[1]),
     );
 }
 function palette(open) {

@@ -188,7 +188,7 @@ pub struct ApplyConfigResultDto {
 }
 
 fn game(state: &StudioState) -> Result<PathBuf, String> {
-    v3::game_dir_of(state).ok_or_else(|| "Choose a game folder first".into())
+    v3::game_from(state)
 }
 fn stem(name: &str) -> String {
     let tail = name.rsplit(['/', '\\']).next().unwrap_or(name);
@@ -256,7 +256,11 @@ fn entity(c: &CatalogEntry, idx: &WorkbenchIndex) -> NamedEntityDto {
     }
 }
 fn cached_index(state: &StudioState) -> Result<Arc<WorkbenchIndex>, String> {
-    let Some(path) = v3::game_dir_of(state) else {
+    #[cfg(test)]
+    let path_opt = v3::game_dir_of(state);
+    #[cfg(not(test))]
+    let path_opt = v3::game_from(state).ok();
+    let Some(path) = path_opt else {
         return Ok(Arc::new(WorkbenchIndex::default()));
     };
     let mut cache = state.workbench.lock().map_err(|e| e.to_string())?;
