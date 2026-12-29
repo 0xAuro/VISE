@@ -1115,6 +1115,9 @@ class InstallViseCmdTests(unittest.TestCase):
         self.run_installer("/install")
         self.assertTrue(self.exists("plugins/hello.asi"))
 
+    def test_arabic_locale_preserves_community_override(self) -> None:
+        self.check_locale_preserves_community_override("plugins/locales/ar.json")
+
     def test_korean_locale_preserves_community_override(self) -> None:
         self.check_locale_preserves_community_override("plugins/locales/ko-KR.json")
 
@@ -1135,6 +1138,9 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertNotIn(rel, json.loads(self.read(".vise-install-manifest.json"))["installed_files"])
         self.run_installer("/uninstall")
         self.assertEqual(self.read(rel), '{"Settings":"custom"}')
+
+    def test_arabic_locale_upgrade_and_local_edits(self) -> None:
+        self.check_locale_upgrade_and_local_edits("plugins/locales/ar.json")
 
     def test_korean_locale_upgrade_and_local_edits(self) -> None:
         self.check_locale_upgrade_and_local_edits("plugins/locales/ko-KR.json")
@@ -1159,6 +1165,9 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(self.read(rel), "edited")
         self.run_installer("/uninstall")
         self.assertEqual(self.read(rel), "edited")
+
+    def test_arabic_locale_in_place_without_inventory(self) -> None:
+        self.check_locale_in_place_without_inventory("plugins/locales/ar.json")
 
     def test_korean_locale_in_place_without_inventory(self) -> None:
         self.check_locale_in_place_without_inventory("plugins/locales/ko-KR.json")

@@ -3697,7 +3697,8 @@ void test_community_locale_packs() {
         bool require_cyrillic;
         bool require_cjk;
     };
-    static constexpr std::array<PackExpect, 9> kPacks = {{
+    static constexpr std::array<PackExpect, 10> kPacks = {{
+        {"ar",    "ar.json",    "العربية",        false, false},
         {"es",    "es.json",    "Español",        false, false},
         {"pt-BR", "pt-BR.json", "Português (BR)", false, false},
         {"de",    "de.json",    "Deutsch",        false, false},
@@ -3731,6 +3732,37 @@ void test_community_locale_packs() {
         "Control Pipe Status",
     }};
 
+    CHECK(sanitize_language_code("AR") == "ar");
+    // Existing regional packs keep their original identity across reloads.
+    {
+        ScopedTempDir regional("arabic_locales");
+        for (std::string code : {"ar", "ar-SA", "ar-EG", "ar-AE"}) {
+            std::ofstream file(regional.path / (code + ".json"), std::ios::binary);
+            file << R"({"Settings":")" << code << R"("})";
+        }
+        MenuI18n packs(regional.path);
+        for (const auto* code : {"ar-SA", "ar-EG", "ar-AE", "ar"}) {
+            CHECK(packs.set_language(code));
+            packs.refresh_locales();
+            CHECK(packs.language() == code);
+            CHECK(packs.translate("Settings") == code);
+        }
+    }
+    const auto unit = [](const char*) { return 1.0f; };
+    CHECK(layout_arabic_text("ABCDE", 2, unit) == "AB\nCD\nE");
+    CHECK(layout_arabic_text("a bc\n\nxyz", 2, unit) == "a\nbc\n\nxy\nz");
+    CHECK(layout_arabic_text("A", 0.5f, unit) == "A");
+    CHECK(contains_arabic("العربية"));
+    CHECK(!contains_arabic("Windows 11"));
+#if defined(_WIN32) && __has_include(<icu.h>)
+    CHECK(arabic_visual_line("باب") == "\uFE8F\uFE8E\uFE91");
+    CHECK(arabic_visual_line("مركبة 0xD6B5257B").starts_with("0xD6B5257B"));
+    CHECK(layout_arabic_text("بببب", 2, unit) == "\uFE92\uFE91\n\uFE90\uFE92");
+    CHECK(layout_arabic_text("بببب", 0, unit) == arabic_visual_line("بببب"));
+    CHECK(layout_arabic_text("باب 1234", 3, unit) == "\uFE8F\uFE8E\uFE91\n123\n4");
+    CHECK(layout_arabic_text("لا", 1, unit) == arabic_visual_line("لا"));
+    CHECK(arabic_visual_line("سرعة 125 km/h").find("125 km/h") != std::string::npos);
+#endif
     for (const auto& pack : kPacks) {
         const auto file_path = locales_dir / pack.filename;
         CHECK(std::filesystem::is_regular_file(file_path));
@@ -3767,7 +3799,7 @@ void test_community_locale_packs() {
                     saw_cjk = true;
                 }
                 // The CJK fallback fonts lack letters such as U+1EBF.
-                if (std::string_view(pack.code) == "vi") {
+                if (std::string_view(pack.code) == "vi" || std::string_view(pack.code) == "ar") {
                     CHECK(in_overlay_primary_ranges(cp));
                 }
             }
@@ -3785,10 +3817,10 @@ void test_community_locale_packs() {
         }
     }
 
-    // Load all 9 packs via MenuI18n and verify discovery, switching, and UTF-8 corpus.
+    // Load all 10 packs via MenuI18n and verify discovery, switching, and UTF-8 corpus.
     MenuI18n i18n(locales_dir);
     const auto avail = i18n.available_locales();
-    CHECK(avail.size() >= 11u); // en, zh-CN, de, es, fr, ko-KR, pt-BR, ru, tr, vi, zh-TW
+    CHECK(avail.size() >= 12u); // en, zh-CN, ar, de, es, fr, ko-KR, pt-BR, ru, tr, vi, zh-TW
     for (const auto& pack : kPacks) {
         CHECK(i18n.set_language(pack.code));
         CHECK(i18n.language() == pack.code);
@@ -3803,6 +3835,14 @@ void test_community_locale_packs() {
         CHECK(i18n.active_language_needs_cjk());
     }
 
+    CHECK(i18n.set_language("ar"));
+    CHECK(i18n.translate("MAIN MENU") == "القائمة الرئيسية");
+    CHECK(i18n.translate("Save Current Vehicle") == "حفظ المركبة الحالية");
+    CHECK(contains_arabic(i18n.translate_builtin("NPC disguise active. Restore your original protagonist before saving.")));
+    CHECK(i18n.translate("Clone Current Vehicle") == "نسخ المركبة الحالية");
+    CHECK(i18n.translate("My Garage") == "قراجي");
+    CHECK(i18n.translate("SAVED GARAGE (2 / 256)") == "القراج (2 / 256)");
+    CHECK(i18n.translate("Saved vehicle: Hellcat") == "تم حفظ المركبة: Hellcat");
     CHECK(i18n.set_language("ko-KR"));
     CHECK(i18n.translate("MAIN MENU") == "메인 메뉴");
     CHECK(i18n.translate("Apply loadout 'Night' | Vehicle: Bravado Banshee (Right/F7/X: Delete)") ==

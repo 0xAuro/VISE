@@ -638,8 +638,8 @@ struct OverlayDx12::CjkGlyphAtlas {
             return false;
         }
 
-        // Prefer Segoe UI / Arial for Latin-Extended & Cyrillic (< 0x2E80) and YaHei for CJK.
-        const bool prefer_latin = (cp < 0x2E80u) && (latin_font != nullptr);
+        // Segoe UI/Arial also cover the contextual glyphs produced by Arabic shaping.
+        const bool prefer_latin = (cp < 0x2E80u || (cp >= 0xFE70u && cp <= 0xFEFCu)) && latin_font;
         HFONT primary = prefer_latin ? latin_font : (font ? font : latin_font);
         const TEXTMETRICW* active_tm = prefer_latin ? &latin_tm : (font ? &tm : &latin_tm);
         if (cp >= 0xAC00u && cp <= 0xD7A3u && korean_font) {
@@ -1145,7 +1145,7 @@ void OverlayDx12::render() {
             cjk_atlas_ = std::make_unique<CjkGlyphAtlas>();
             // Pre-warm built-in and community locale names (CJK, Latin-Extended, Cyrillic)
             // so the Language picker renders every option crisply on the first frame.
-            const std::string_view warm = "简体中文 한국어 Español Português Deutsch Français Русский";
+            const std::string warm = "简体中文 한국어 Español Português Deutsch Français Русский " + arabic_visual_line("العربية");
             std::size_t wpos = 0u;
             std::uint32_t wcp = 0u;
             FallbackGlyphMetrics wm{};
