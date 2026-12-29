@@ -577,6 +577,11 @@ export function mount(ctx) {
   }
   async function load() {
     const id = ++seq;
+    if (!list.childElementCount) {
+      list.replaceChildren(
+        el("p", "empty-catalog", "Indexing GTA VI vehicles…"),
+      );
+    }
     const page = await ctx.invoke("studio_list_vehicles", {
       classId: classes.value || null,
       query: search.value || null,

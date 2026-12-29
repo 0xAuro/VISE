@@ -337,22 +337,48 @@ fn cached_index(state: &StudioState) -> Result<Arc<WorkbenchIndex>, String> {
             && a.hit.archive_label == b.hit.archive_label
             && a.hit.entry_index == b.hit.entry_index
     });
+    let is_hi = |name: &str| {
+        let s = stem(name);
+        s.ends_with("_hi") || s.ends_with("+hi")
+    };
+    fn hi_base(s: &str) -> Option<&str> {
+        s.strip_suffix("_hi").or_else(|| s.strip_suffix("+hi"))
+    }
+    let model_rank = |m: &ModelRef| -> (u8, u8, u64) {
+        let hi_score = if is_hi(&m.hit.name) { 2 } else { 1 };
+        let ext_score = match m.hit.ext.as_str() {
+            "zft" => 3,
+            "zdr" => 2,
+            _ => 1,
+        };
+        (hi_score, ext_score, m.hit.size)
+    };
     for (i, m) in idx.models.iter().enumerate() {
         let s = stem(&m.hit.name);
-        // Prefer fragments for main vehicles, not their dictionary/LOD variants.
-        let replace = idx
+        let rank = model_rank(m);
+        // Prefer high-detail (+hi/_hi) hero fragments and larger full meshes over LOD stubs.
+        if idx
             .by_stem
             .get(&s)
-            .is_none_or(|old| m.hit.ext == "zft" && idx.models[*old].hit.ext != "zft");
-        if replace {
-            idx.by_stem.insert(s, i);
+            .is_none_or(|old| rank > model_rank(&idx.models[*old]))
+        {
+            idx.by_stem.insert(s.clone(), i);
+        }
+        if let Some(base) = hi_base(&s) {
+            if idx
+                .by_stem
+                .get(base)
+                .is_none_or(|old| rank > model_rank(&idx.models[*old]))
+            {
+                idx.by_stem.insert(base.to_string(), i);
+            }
         }
         if m.hash != 0 {
-            let replace = idx
+            if idx
                 .by_hash
                 .get(&m.hash)
-                .is_none_or(|old| m.hit.ext == "zft" && idx.models[*old].hit.ext != "zft");
-            if replace {
+                .is_none_or(|old| rank > model_rank(&idx.models[*old]))
+            {
                 idx.by_hash.insert(m.hash, i);
             }
         }
@@ -511,13 +537,19 @@ fn link_named_weapon_models(idx: &mut WorkbenchIndex) {
                     .enumerate()
                     .filter_map(|(i, k)| weapon_match_rank(k, &name).map(|r| (r, i)))
                     .min()?;
-                // Full weapons precede component resources and then LOD fallbacks.
+                // Prefer high-detail (_hi/+hi) full weapons over low-LOD stubs, then larger mesh files.
+                let is_hi = name.ends_with("_hi") || name.ends_with("+hi");
+                let is_low_lod = !is_hi && crate::v4::is_lod_variant(&m.hit.name);
                 let component = name
                     .split('_')
                     .skip(3)
-                    .any(|s| s.bytes().any(|b| b.is_ascii_alphabetic()) && !s.starts_with("lod"));
+                    .any(|s| {
+                        s != "hi"
+                            && s.bytes().any(|b| b.is_ascii_alphabetic())
+                            && !s.starts_with("lod")
+                    });
                 Some((
-                    (crate::v4::is_lod_variant(&m.hit.name), component, rank),
+                    (is_low_lod, component, !is_hi, rank, std::cmp::Reverse(m.hit.size)),
                     name,
                 ))
             })
@@ -770,18 +802,12 @@ fn link_configs(session: &v3::RpfSession, idx: &mut WorkbenchIndex) -> Result<()
             "carvariation",
             "vehicle_damage",
             "vehiclepoints",
-            "vehicle_metadata",
         ]
         .iter()
         .any(|k| n.contains(k));
-        let core_weapon = [
-            "weapons.meta",
-            "weapon_metadata",
-            "weaponcomponents",
-            "weapon_surface",
-        ]
-        .iter()
-        .any(|k| n.contains(k));
+        let core_weapon = ["weapons.meta", "weaponcomponents", "weapon_surface"]
+            .iter()
+            .any(|k| n.contains(k));
         if !core_vehicle && !core_weapon {
             continue;
         }

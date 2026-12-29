@@ -386,7 +386,7 @@ layout(location=0) in vec3 position;layout(location=1) in vec3 normal;layout(loc
       compile(
         gl.FRAGMENT_SHADER,
         `#version 300 es
-precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform float opacity;uniform int lit;uniform bool textured;uniform sampler2D diffuse;out vec4 result;void main(){vec4 base=textured?texture(diffuse,texcoord):vec4(color,1.0);if(base.a<.08)discard;float l=lit==1?.32+.68*max(dot(normalize(n),normalize(vec3(.5,-.6,1.0))),0.0):1.0;result=vec4(lit==2?normalize(n)*.5+.5:base.rgb*l,base.a*opacity);}`,
+precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform float opacity;uniform int lit;uniform bool textured;uniform sampler2D diffuse;out vec4 result;void main(){vec4 base=textured?texture(diffuse,texcoord):vec4(color,1.0);if(base.a<.08)discard;vec3 nn=normalize(gl_FrontFacing?n:-n);vec3 keyL=normalize(vec3(.55,-.65,.95));vec3 fillL=normalize(vec3(-.7,.45,.35));vec3 rimL=normalize(vec3(-.2,.85,.45));float diff=max(dot(nn,keyL),0.0)*.72+max(dot(nn,fillL),0.0)*.30+max(dot(nn,rimL),0.0)*.20;float spec=pow(max(dot(nn,normalize(keyL+normalize(vec3(0.0,-1.0,.4)))),0.0),24.0)*.22;vec3 albedo=textured?max(base.rgb,vec3(.085,.088,.105)):base.rgb;vec3 shaded=albedo*(.38+diff)+vec3(spec);result=vec4(lit==2?nn*.5+.5:lit==1?shaded:base.rgb,base.a*opacity);}`,
       ),
     );
     gl.linkProgram(program);

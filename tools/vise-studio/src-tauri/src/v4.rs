@@ -26,13 +26,11 @@ pub fn is_lod_variant(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     let stem = n.rsplit_once('.').map_or(n.as_str(), |(s, _)| s);
     [
-        "_hi",
         "_mid",
         "_low",
         "_batchlod",
         "_slod",
         "_lod",
-        "+hi",
         "+lo",
     ]
     .iter()
@@ -792,15 +790,15 @@ mod tests {
     #[test]
     fn lod_filter_handles_numbered_suffixes_without_hiding_base_names() {
         for name in [
-            "devanity_hi.zft",
             "prop_mid.zdr",
+            "prop_low.zdr",
             "block_batchlod12.zdd",
             "palm_slod2.zdr",
-            "ped+hi.zdd",
+            "ped+lo.zdd",
         ] {
             assert!(is_lod_variant(name), "{name}");
         }
-        for name in ["devanity.zft", "prop_highway.zdr", "prop_lodestone.zdr"] {
+        for name in ["devanity.zft", "devanity_hi.zft", "ped+hi.zdd", "prop_highway.zdr", "prop_lodestone.zdr"] {
             assert!(!is_lod_variant(name), "{name}");
         }
     }
