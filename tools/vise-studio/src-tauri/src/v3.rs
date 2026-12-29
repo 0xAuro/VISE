@@ -224,7 +224,11 @@ pub struct InstallResultDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerModItem {
+    pub id: String,
     pub name: String,
+    pub version: String,
+    pub file_count: usize,
+    pub kind: String,
     pub path: String,
     pub has_manifest: bool,
 }
@@ -1118,7 +1122,7 @@ pub fn install(state: &StudioState, session: &RpfSession, runner: &Path, mod_nam
     if safe.is_empty() {
         return Err("mod name is empty".into());
     }
-    let mod_dir = runner.join("mods").join(&safe);
+    let mod_dir = runner.join("packages").join(&safe);
     if mod_dir.starts_with(session.game.as_path()) {
         return Err("refusing to write inside the stock game folder".into());
     }
@@ -1185,11 +1189,19 @@ pub fn install(state: &StudioState, session: &RpfSession, runner: &Path, mod_nam
         out.flush().map_err(|e| e.to_string())?;
         written.push(rel.replace('\\', "/"));
     }
+    let scripts: Vec<String> = written
+        .iter()
+        .filter(|p| p.ends_with(".luau"))
+        .cloned()
+        .collect();
+    let has_stream = written.iter().any(|p| p.starts_with("stream/"));
     let manifest = serde_json::json!({
         "schema": "vise.mod.v1",
         "id": safe,
         "name": mod_name,
         "version": "1.0.0",
+        "scripts": scripts,
+        "stream": if has_stream { serde_json::json!("stream") } else { serde_json::Value::Null },
         "files": written,
     });
     fs::write(mod_dir.join("vise.mod.json"), serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -1794,24 +1806,71 @@ pub fn studio_export_staged_zip(
     })
 }
 
+fn count_dir_files(dir: &Path, depth: u32) -> usize {
+    if depth > 4 {
+        return 0;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return 0 };
+    let mut n = 0;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            n += count_dir_files(&p, depth + 1);
+        } else {
+            n += 1;
+        }
+    }
+    n
+}
+
 #[tauri::command]
 pub fn list_runner_mods(runner_path: String) -> Result<Vec<RunnerModItem>, String> {
-    let root = Path::new(&runner_path).join("mods");
-    if !root.is_dir() {
-        return Ok(Vec::new());
-    }
+    let base = Path::new(&runner_path);
     let mut items = Vec::new();
-    for entry in fs::read_dir(&root).map_err(|e| e.to_string())?.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+    for (sub, kind) in [("packages", "package"), ("mods", "folder")] {
+        let root = base.join(sub);
+        if !root.is_dir() {
             continue;
         }
-        items.push(RunnerModItem {
-            name: file_name(&path),
-            path: path.display().to_string(),
-            has_manifest: path.join("vise.mod.json").is_file(),
-        });
+        let Ok(rd) = fs::read_dir(&root) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let dir_name = file_name(&path);
+            let manifest_path = path.join("vise.mod.json");
+            let has_manifest = manifest_path.is_file();
+            let (mut name, mut version, mut file_count) = (dir_name.clone(), String::new(), 0usize);
+            if has_manifest {
+                if let Ok(raw) = fs::read_to_string(&manifest_path) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(s) = val.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                            name = s.to_string();
+                        }
+                        if let Some(s) = val.get("version").and_then(|v| v.as_str()) {
+                            version = s.to_string();
+                        }
+                        if let Some(arr) = val.get("files").and_then(|v| v.as_array()) {
+                            file_count = arr.len();
+                        }
+                    }
+                }
+            }
+            if file_count == 0 {
+                file_count = count_dir_files(&path, 0);
+            }
+            items.push(RunnerModItem {
+                id: dir_name,
+                name,
+                version,
+                file_count,
+                kind: kind.to_string(),
+                path: path.display().to_string(),
+                has_manifest,
+            });
+        }
     }
-    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items.sort_by(|a, b| a.kind.cmp(&b.kind).reverse().then(a.name.cmp(&b.name)));
     Ok(items)
 }

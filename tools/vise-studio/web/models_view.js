@@ -117,6 +117,12 @@ export function mount(ctx, options = {}) {
     selected = m;
     child?.dispose();
     viewport.replaceChildren();
+    const loading = el(
+      "div",
+      "viewport-loading",
+      `Loading ${m.displayName || m.name}…`,
+    );
+    viewport.append(loading);
     ctx.inspect(null);
     list
       .querySelectorAll("button")
@@ -193,6 +199,7 @@ export function mount(ctx, options = {}) {
         );
       }
       await meshReady;
+      loading.remove();
       if (!life.alive || id !== loadSeq || m.external) return;
       const d = await detailPromise,
         rendererLife = child;
@@ -292,6 +299,7 @@ export function mount(ctx, options = {}) {
         inspector.querySelector(".inspector-facts"),
       );
     } catch (e) {
+      loading.remove();
       if (life.alive && id === loadSeq) ctx.toast(String(e.message || e));
     }
   }

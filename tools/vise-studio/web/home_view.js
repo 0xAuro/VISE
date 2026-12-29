@@ -45,7 +45,7 @@ export function mount(ctx) {
     [
       "meta",
       "Animations",
-      "Edit MoVE v19 state machines, pose 3D FK skeletons, inspect .zcd clip dicts, and export Luau.",
+      "Inspect & compile add-on MoVE v19 .mrf graphs, animate 3D FK keyframe .zcd clips (non-replacing), and export Luau.",
       "Open Animations",
       () => route("animations"),
     ],

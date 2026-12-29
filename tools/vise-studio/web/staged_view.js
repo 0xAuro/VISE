@@ -73,7 +73,7 @@ export function mount(ctx, options = {}) {
         ctx.toast(feedback.textContent);
         if (!zip) {
           feedback.textContent +=
-            " ? " + (result.reload || "DevBridge status unavailable");
+            " \u00b7 " + (result.reload || "DevBridge status unavailable");
           await loadInstalled();
         }
       }
@@ -136,14 +136,18 @@ export function mount(ctx, options = {}) {
         row.append(
           el(
             "span",
-            "kind-chip",
-            c.kind === "script"
-              ? "LUAU"
-              : c.kind === "texture"
-                ? "DGTEX"
-                : c.kind === "model"
-                  ? "GLB"
-                  : "XML",
+            "kind-chip" + (c.kind === "anim" ? " is-addon" : ""),
+            c.kind === "anim"
+              ? c.target.endsWith(".mrf")
+                ? "MRF ADD-ON"
+                : "ZCD ADD-ON"
+              : c.kind === "script"
+                ? "LUAU"
+                : c.kind === "texture"
+                  ? "DGTEX"
+                  : c.kind === "model"
+                    ? "GLB"
+                    : "XML",
           ),
           text,
           el("span", "mono", bytes(c.sizeBytes)),
@@ -177,14 +181,29 @@ export function mount(ctx, options = {}) {
       if (!life.alive) return;
       if (!mods.length)
         installed.append(el("p", "muted", "No mods installed."));
-      for (const m of mods)
-        installed.append(
-          el(
-            "div",
-            "installed-row",
-            `${m.name || m.id} \u00b7 ${m.version || ""} \u00b7 ${m.fileCount || 0} files`,
-          ),
-        );
+      for (const m of mods) {
+        const row = el("div", "installed-row");
+        const meta = [
+          m.kind === "package" ? "Package" : null,
+          m.version ? `v${m.version}` : null,
+          `${m.fileCount || 0} files`,
+        ]
+          .filter(Boolean)
+          .join(" \u00b7 ");
+        const info = el("div");
+        info.append(el("strong", "", m.name || m.id), el("small", "muted", meta));
+        row.append(info);
+        if (m.path) {
+          row.append(
+            button("Open Folder", () =>
+              ctx.run(() =>
+                ctx.invoke("reveal_in_explorer", { path: m.path }),
+              ),
+            ),
+          );
+        }
+        installed.append(row);
+      }
     } catch (e) {
       if (life.alive)
         installed.append(el("p", "muted", String(e.message || e)));

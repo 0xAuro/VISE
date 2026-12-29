@@ -50,6 +50,11 @@ export function fieldsEditor(fields, onChange = () => {}) {
     for (const key of ["min", "max", "step"])
       if (f[key] != null) input[key] = f[key];
     if (f.kind === "int") input.step = "1";
+    const initial = f.kind === "bool" ? !!f.value : (f.value ?? "");
+    const markDirty = () => {
+      const current = f.kind === "bool" ? input.checked : input.value;
+      row.classList.toggle("is-dirty", String(current) !== String(initial));
+    };
     let slider;
     if (["float", "int"].includes(f.kind) && f.min != null && f.max != null) {
       slider = el("input");
@@ -61,18 +66,20 @@ export function fieldsEditor(fields, onChange = () => {}) {
       slider.setAttribute("aria-label", (f.label || f.key) + " slider");
       slider.oninput = () => {
         input.value = slider.value;
+        markDirty();
         onChange();
       };
     }
     input.oninput = () => {
       if (slider) slider.value = input.value;
+      markDirty();
       onChange();
     };
     row.append(el("span", "", f.label || f.key), input);
     if (slider) row.append(slider);
     row.append(el("small", "muted", f.description || f.key));
     root.append(row);
-    inputs.set(f.key, { f, input });
+    inputs.set(f.key, { f, input, slider, row, initial });
   }
   return {
     root,
@@ -86,6 +93,15 @@ export function fieldsEditor(fields, onChange = () => {}) {
               ? input.value
               : Number(input.value),
       })),
+    reset: () => {
+      for (const { f, input, slider, row, initial } of inputs.values()) {
+        if (f.kind === "bool") input.checked = !!initial;
+        else input.value = initial;
+        if (slider) slider.value = initial;
+        row.classList.remove("is-dirty");
+      }
+      onChange();
+    },
     valid: () =>
       [...inputs.values()].every(({ input }) => input.checkValidity()),
   };
@@ -135,7 +151,11 @@ export function mountConfig(ctx, host, doc, args, onXml = () => {}) {
         "accent",
       );
     stage.disabled = doc.editable === false;
-    panel.append(stage, status);
+    const reset = button("Reset to Stock", () => {
+      fields.reset();
+      status.textContent = "Reverted fields to stock values.";
+    });
+    panel.append(stage, reset, status);
   }
   function render(data) {
     items.querySelectorAll("button,p").forEach((n) => n.remove());

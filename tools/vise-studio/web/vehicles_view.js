@@ -164,7 +164,7 @@ export function mount(ctx) {
         row.append(textureStatus, textureTarget);
         body.append(row);
       }
-      body.append(el("h3", "", "Attached Mod Parts"));
+      body.append(el("h3", "", `Attached Mod Parts (${work.parts.length})`));
       if (!work.parts.length)
         body.append(
           el(
@@ -173,37 +173,56 @@ export function mount(ctx) {
             "No separate mod parts found. Submeshes and bone sockets remain available.",
           ),
         );
-      for (const p of work.parts) {
-        const b = button(
-          p.label,
-          () =>
-            ctx.run(async () => {
-              const id = ++overlaySeq;
-              part = p;
-              isolated = false;
-              glbPath = "";
-              previewReady = false;
-              const payload = await ctx.invoke(
-                "studio_load_rpf_model_vmesh1",
-                args(p),
-              );
-              if (!life.alive || id !== overlaySeq) return;
-              partPayload = payload;
-              if (renderedTarget !== selected) await loadRenderer(selected);
-              if (!life.alive || id !== overlaySeq) return;
-              child.setOverlayMesh(payload, {
-                mode: "attach",
-                offset: p.attachPos,
-                isolate: false,
-              });
-              renderInspector();
-            }),
-          "model-row",
-        );
-        b.classList.toggle("selected", p === part);
-        b.title = p.attachBone;
-        body.append(b);
+      const partsHost = el("div");
+      const paintParts = (q = "") => {
+        partsHost.replaceChildren();
+        const needle = q.trim().toLowerCase();
+        for (const p of work.parts.filter(
+          (p) =>
+            !needle ||
+            p.label.toLowerCase().includes(needle) ||
+            (p.attachBone || "").toLowerCase().includes(needle),
+        )) {
+          const b = button(
+            p.label,
+            () =>
+              ctx.run(async () => {
+                const id = ++overlaySeq;
+                part = p;
+                isolated = false;
+                glbPath = "";
+                previewReady = false;
+                const payload = await ctx.invoke(
+                  "studio_load_rpf_model_vmesh1",
+                  args(p),
+                );
+                if (!life.alive || id !== overlaySeq) return;
+                partPayload = payload;
+                if (renderedTarget !== selected) await loadRenderer(selected);
+                if (!life.alive || id !== overlaySeq) return;
+                child.setOverlayMesh(payload, {
+                  mode: "attach",
+                  offset: p.attachPos,
+                  isolate: false,
+                });
+                renderInspector();
+              }),
+            "model-row",
+          );
+          b.classList.toggle("selected", p === part);
+          b.title = p.attachBone;
+          partsHost.append(b);
+        }
+      };
+      if (work.parts.length > 8) {
+        const partFilter = el("input");
+        partFilter.placeholder = "Filter mod parts (spoiler, bumper, bonnet…)";
+        partFilter.setAttribute("aria-label", "Filter mod parts");
+        partFilter.oninput = () => paintParts(partFilter.value);
+        body.append(partFilter);
       }
+      paintParts();
+      body.append(partsHost);
       if (part && partPayload) {
         const isolate = el("input");
         isolate.type = "checkbox";
@@ -286,6 +305,10 @@ export function mount(ctx) {
               }),
             "accent",
           ),
+          button("Reset to Stock", () => {
+            fields.reset();
+            status.textContent = "Reverted fields to stock values.";
+          }),
           button("Open Raw XML", () =>
             ctx.show("archives", {
               archiveChain: config.archiveChain,
@@ -564,6 +587,15 @@ export function mount(ctx) {
     scale = 1;
     translation = [0, 0, 0];
     rotation = [0, 0, 0];
+    list
+      .querySelectorAll(".model-row")
+      .forEach((r) => r.classList.toggle("selected", r.dataset.model === a.model));
+    const loading = el(
+      "div",
+      "viewport-loading",
+      `Loading ${a.displayName || a.model}…`,
+    );
+    viewport.append(loading);
     ctx.inspect(null);
     const [w, d] = await Promise.all([
       ctx.invoke("studio_inspect_vehicle_workbench", { model: a.model }),
@@ -573,6 +605,7 @@ export function mount(ctx) {
     work = w;
     detail = d;
     await loadRenderer(a);
+    loading.remove();
     if (life.alive && id === loadSeq) renderInspector();
   }
   async function load() {
@@ -611,6 +644,8 @@ export function mount(ctx) {
         "model-row",
       );
       row.disabled = !a.foundInGame;
+      row.dataset.model = a.model;
+      row.classList.toggle("selected", selected?.model === a.model);
       row.append(
         el("strong", "", a.displayName),
         el(
