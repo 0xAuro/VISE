@@ -137,6 +137,14 @@ struct GameUiGame {
     void (*settings_value_change)(void* page, void* address) = nullptr;
     void (*settings_row_refresh)(void* row) = nullptr;
     bool (*settings_row_visibility)(void* row) = nullptr;
+    // Selector (enum) rows, verified apart from the switches.
+    void (*settings_choice_refresh)(void* row) = nullptr;
+    void (*settings_choice_update)(void* row, void* path) = nullptr;
+    void (*settings_switch_update)(void* row, void* path) = nullptr;
+    void (*settings_field_notify)(void* field, uint32_t value, void* path, uint32_t property) = nullptr;
+    void (*settings_rows_update)(void* page) = nullptr; // runs update on the selected row only
+    void (*settings_page_refresh)(void* page) = nullptr; // marks the page: its next tick lays out every row again
+    void (*settings_details)(void* page) = nullptr; // copies the selected row's description to the page
 
     // Native Settings Pages (tabs, sections, switches, sliders, lists, actions).
     void (*settings_fill_tabs)(void* screen) = nullptr;
@@ -444,6 +452,9 @@ struct GameUiRuntime {
     std::atomic<bool> pause_close_disabled{false};
     bool settings_symbols_ok = false;
     std::atomic<bool> settings_ready{false}; // symbols + the two Settings detours
+    std::atomic<uint32_t> settings_tab{0x8CB118F1u}; // vise.ini settings_tab (Display by default)
+    std::atomic<uint32_t> settings_last_outcome{0u};  // last logged build result
+    std::array<std::atomic<uint32_t>, 10> settings_tabs_seen{};
     bool settings_pages_symbols_ok = false;
     std::atomic<bool> settings_pages_ready{false}; // symbols + the eight Settings Page detours
     std::atomic<bool> settings_pages_disabled{false};
@@ -495,6 +506,12 @@ struct GameUiRuntime {
         std::string text;
         uint8_t value = 0u;    // last committed switch value
         bool changed = false;  // set by the value-change detour
+        uint8_t choices = 0u;  // 0 for a switch, else the number of options
+        bool on_off = false;   // options "Off" and "On": drawn as the title's own switch
+        std::array<uint32_t, 4> option_label{}; // text-hook hashes per option: "Label: Option"
+        std::array<uint32_t, 4> option_help{};
+        struct Need { uint32_t row = 0u; uint32_t choices = 0u; bool hide = false; };
+        std::array<Need, 2> needs{}; // greyed out or hidden unless each row is on one of these choices
     };
     std::mutex pause_mutex; // guards pause rows, source visits, focus and callbacks
     std::array<PauseRowEntry, 4> pause_rows{};
@@ -523,6 +540,9 @@ struct GameUiRuntime {
     std::mutex settings_mutex; // guards the section and rows
     std::array<SettingsRowEntry, 8> settings_rows{};
     std::array<uint8_t, 8> settings_values{}; // stable bytes the rows reference
+    // Selector values. The title writes the enum's own width, so each gets eight zeroed bytes.
+    alignas(8) std::array<uint64_t, 8> settings_choice_values{};
+    bool settings_choice_ok = false; // selector row symbols verified
     uint32_t settings_section_id = 0u;
     bool settings_section_active = false;
     std::string settings_section_name;

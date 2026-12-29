@@ -515,6 +515,30 @@ constexpr DataPointerCheck settings_data_checks[] = {
     {0x61A38E0u, 0, 0x22B9440u},   // text widget vtable (derived)
 };
 
+// Selector rows: one row class per enum type. They share every method but the
+// one that names the type. Only classes whose enum has values 0, 1 and 2 are lent.
+constexpr uint32_t settings_choice_vtables[] = {0x61CAF40u, 0x61CAEE0u};
+constexpr SymbolSpec settings_choice_symbols[] = {
+    {"settings.choice_refresh", 0x23A3550u,
+     "41 57 41 56 56 57 55 53 48 83 EC 58 48 8B 41 40 48 89 CE"},
+    {"settings.choice_update", 0x23A3770u,
+     "41 57 41 56 41 54 56 57 55 53 48 83 EC 60 48 89 D6"},
+    {"settings.field_notify", 0x23A38E0u,
+     "48 83 EC 38 4C 89 C0 4C 8B 05 BA 14 A8 07 89 54 24 34"},
+    {"settings.rows_update", 0x23ACC70u,
+     "48 83 EC 48 48 8D 44 24 27 4C 8D 44 24 28 4C 8D 0D 3B 00 00 00"},
+    {"settings.page_refresh", 0x23A5D10u, "C6 81 8C 1B 00 00 01 C3"},
+    {"settings.details", 0x239B480u,
+     "41 57 41 56 41 55 41 54 56 57 53 48 81 EC 70 01 00 00 48 89 CE 31 C0 4C 8D 6C 24 38"},
+};
+constexpr DataPointerCheck settings_choice_data_checks[] = {
+    {0x61CAF40u, 0, 0x239F170u},     {0x61CAF40u, 0x38u, 0x23A3550u},
+    {0x61CAF40u, 0x40u, 0x23A36D0u}, {0x61CAF40u, 0x48u, 0x23A3770u},
+    {0x61CAEE0u, 0, 0x239F170u},     {0x61CAEE0u, 0x38u, 0x23A3550u},
+    {0x61CAEE0u, 0x40u, 0x23A36D0u}, {0x61CAEE0u, 0x48u, 0x23A3770u},
+    {0x61CAE80u, 0x48u, 0x23A3B40u}, // switch update
+};
+
 constexpr DataPointerCheck archive_data_checks[] = {
     {archive_vtable_rva, 0x20u, archive_open_rva},
     {archive_vtable_rva, 0x50u, archive_read_rva},
@@ -590,6 +614,21 @@ constexpr std::size_t settings_row_reference_offset = 0x40u;
 constexpr std::size_t settings_row_label_offset = 0x1Cu;
 constexpr std::size_t settings_row_help_offset = 0x20u;
 constexpr std::size_t settings_row_priority_offset = 0x18u;
+constexpr std::size_t settings_row_visibility_offset = 0x38u; // 0 shown, 1 greyed out, 2 hidden
+// The rest are named by the title's own type description of the row classes.
+constexpr std::size_t settings_row_note_offset = 0x24u;    // extra text ids some stock fields carry
+constexpr std::size_t settings_row_template_offset = 0x34u; // which control draws the row
+// Which of the title's option lists names the value. The lists are game data: an id of ours finds
+// nothing, and the row then keeps whatever words its recycled control showed last.
+constexpr std::size_t settings_row_value_list_offset = 0x58u;
+constexpr uint32_t settings_list_on_off = 0x471B54F1u; // joaat("on_off"), stock for switches
+constexpr std::size_t settings_row_current_offset = 0x68u; // then min, max, step, index, last index
+constexpr uint32_t settings_template_selector = 0xE87016BDu;
+constexpr uint32_t settings_template_switch = 0x21FD55A2u;
+constexpr uint32_t settings_property_label = 0xACEC22BEu;
+constexpr uint32_t settings_property_help = 0x2A6B6DFEu;
+constexpr std::size_t settings_row_vtable_slots = 12u; // same bound as standalone Settings Pages
+static_assert(0x48u / sizeof(void*) < settings_row_vtable_slots);
 constexpr std::size_t settings_rows_tab_offset = 0x22Cu;
 constexpr std::size_t settings_sections_count_offset = 0x21Cu;
 constexpr std::size_t settings_sections_array_offset = 0x220u;
@@ -4997,6 +5036,7 @@ vise_status_t settings_section_add_impl(
     for (auto& row : runtime.settings_rows)
         row = {};
     runtime.settings_values.fill(0u);
+    runtime.settings_choice_values.fill(0u);
     *out_id = runtime.settings_section_id;
     return VISE_OK;
 }
@@ -5017,6 +5057,7 @@ vise_status_t settings_section_remove_impl(GameUiRuntime& runtime, uint32_t id) 
     for (auto& row : runtime.settings_rows)
         row = {};
     runtime.settings_values.fill(0u);
+    runtime.settings_choice_values.fill(0u);
     return VISE_OK;
 }
 
@@ -5092,8 +5133,133 @@ vise_status_t settings_row_remove_impl(GameUiRuntime& runtime, uint32_t id) noex
             row.active = false;
             row.text.clear();
             runtime.settings_values[i] = 0u;
+            runtime.settings_choice_values[i] = 0u;
             return VISE_OK;
         }
+    }
+    return VISE_ERR_NOT_FOUND;
+}
+
+vise_status_t settings_choice_add_impl(
+    GameUiRuntime& runtime,
+    uint32_t section_id,
+    const char* label,
+    const char* const* options,
+    const char* const* descriptions,
+    uint32_t count,
+    int32_t value,
+    uint32_t* out_id) noexcept
+{
+    if (!out_id)
+        return VISE_ERR_INVALID_ARG;
+    *out_id = 0u;
+    GameUiRuntime::SettingsRowEntry entry{};
+    if (!label || !options || count < 2u || count > entry.option_label.size() || value < 0 ||
+        static_cast<uint32_t>(value) >= count)
+        return VISE_ERR_INVALID_ARG;
+    const vise_status_t ready = settings_require_ready(runtime);
+    if (ready != VISE_OK)
+        return ready;
+    if (!runtime.settings_choice_ok)
+        return VISE_ERR_NOT_SUPPORTED;
+
+    std::array<std::string, 4> names;
+    std::array<std::string, 4> helps;
+    if (!read_text(label, entry.text) || entry.text.empty())
+        return VISE_ERR_INVALID_ARG;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!options[i] || !read_text(options[i], names[i]) || names[i].empty())
+            return VISE_ERR_INVALID_ARG;
+        if (descriptions && descriptions[i] &&
+            (!read_text(descriptions[i], helps[i]) || helps[i].empty()))
+            return VISE_ERR_INVALID_ARG;
+        if (entry.text.size() + 2u + names[i].size() > text_max)
+            return VISE_ERR_INVALID_ARG;
+    }
+    entry.on_off = count == 2u && names[0] == "Off" && names[1] == "On";
+
+    std::lock_guard<std::mutex> guard(runtime.settings_mutex);
+    if (!runtime.settings_section_active || runtime.settings_section_id != section_id)
+        return VISE_ERR_NOT_FOUND;
+    std::size_t free_index = 0u;
+    while (free_index < runtime.settings_rows.size() && runtime.settings_rows[free_index].active)
+        ++free_index;
+    if (free_index == runtime.settings_rows.size())
+        return VISE_ERR_OUT_OF_MEMORY;
+    auto& texts = TextHook::instance();
+    entry.label = texts.add(entry.text);
+    bool stored = entry.label != 0u;
+    for (uint32_t i = 0; i < count && stored; ++i) {
+        entry.option_label[i] =
+            entry.on_off ? entry.label : texts.add(entry.text + ": " + names[i]);
+        entry.option_help[i] = helps[i].empty() ? 0u : texts.add(helps[i]);
+        stored = entry.option_label[i] != 0u && (helps[i].empty() || entry.option_help[i] != 0u);
+    }
+    if (!stored)
+        return VISE_ERR_OUT_OF_MEMORY;
+    uint32_t id = runtime.next_settings_id++;
+    if (id == 0u)
+        id = runtime.next_settings_id++;
+    entry.active = true;
+    entry.id = id;
+    entry.section = section_id;
+    entry.choices = static_cast<uint8_t>(count);
+    entry.value = static_cast<uint8_t>(value);
+    runtime.settings_choice_values[free_index] = static_cast<uint64_t>(value);
+    runtime.settings_rows[free_index] = std::move(entry);
+    *out_id = id;
+    return VISE_OK;
+}
+
+vise_status_t settings_row_needs_impl(
+    GameUiRuntime& runtime, uint32_t id, uint32_t other_id, uint32_t choice_mask) noexcept
+{
+    const bool hide = (choice_mask & VISE_SETTINGS_NEED_HIDE) != 0u;
+    choice_mask &= ~VISE_SETTINGS_NEED_HIDE;
+    if (id == 0u || other_id == 0u || id == other_id || choice_mask == 0u)
+        return VISE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> guard(runtime.settings_mutex);
+    GameUiRuntime::SettingsRowEntry* row = nullptr;
+    bool other = false;
+    for (auto& entry : runtime.settings_rows) {
+        if (!entry.active || !entry.choices)
+            continue;
+        if (entry.id == id)
+            row = &entry;
+        other = other || entry.id == other_id;
+    }
+    if (!row || !other)
+        return VISE_ERR_NOT_FOUND;
+    for (auto& need : row->needs) {
+        if (need.row != 0u && need.row != other_id)
+            continue;
+        need = {other_id, choice_mask, hide};
+        return VISE_OK;
+    }
+    return VISE_ERR_OUT_OF_MEMORY;
+}
+
+vise_status_t settings_row_set_impl(GameUiRuntime& runtime, uint32_t id, int32_t value) noexcept
+{
+    if (id == 0u)
+        return VISE_ERR_INVALID_ARG;
+    const vise_status_t ready = settings_require_ready(runtime);
+    if (ready != VISE_OK)
+        return ready;
+    std::lock_guard<std::mutex> guard(runtime.settings_mutex);
+    for (std::size_t i = 0; i < runtime.settings_rows.size(); ++i) {
+        auto& row = runtime.settings_rows[i];
+        if (!row.active || row.id != id)
+            continue;
+        if (value < 0 || value >= (row.choices ? static_cast<int32_t>(row.choices) : 2))
+            return VISE_ERR_INVALID_ARG;
+        row.value = static_cast<uint8_t>(value);
+        row.changed = false;
+        if (row.choices)
+            runtime.settings_choice_values[i] = static_cast<uint64_t>(value);
+        else
+            runtime.settings_values[i] = static_cast<uint8_t>(value);
+        return VISE_OK;
     }
     return VISE_ERR_NOT_FOUND;
 }
@@ -6641,7 +6807,9 @@ void* find_settings_section(void* rows, uint32_t hash) noexcept
     return nullptr;
 }
 
-void* first_bool_row_reference(GameUiRuntime& runtime, void* section) noexcept
+// visible_only skips rows the title hides or greys out (row+0x38 != 0). The
+// title computes that byte from the field's own platform condition.
+void* first_bool_row_reference(GameUiRuntime& runtime, void* section, bool visible_only) noexcept
 {
     const uint32_t count = read_u32(section, settings_section_count_offset);
     void* const array = read_pointer(section, settings_section_rows_offset);
@@ -6652,8 +6820,35 @@ void* first_bool_row_reference(GameUiRuntime& runtime, void* section) noexcept
         void* const row = rows[i];
         if (row && read_pointer(row, widget_vtable_offset) ==
                        reinterpret_cast<void*>(static_cast<uintptr_t>(
-                           runtime.image_base + settings_switch_row_vtable_rva)))
+                           runtime.image_base + settings_switch_row_vtable_rva)) &&
+            (!visible_only || read_u8(row, settings_row_visibility_offset) == 0u))
             return row;
+    }
+    return nullptr;
+}
+
+// The stock switch whose field metadata our rows borrow: a visible one from
+// Display's Visual effects, else a visible one from any section of this tab,
+// else a hidden one (our copies are then made visible explicitly).
+void* find_settings_donor(GameUiRuntime& runtime, void* rows) noexcept
+{
+    const uint32_t count = read_u32(rows, settings_sections_count_offset);
+    auto* const sections =
+        static_cast<uint8_t*>(read_pointer(rows, settings_sections_array_offset));
+    if (!sections || count > 512u)
+        return nullptr;
+    void* const visual = find_settings_section(rows, settings_visual_effects_section);
+    for (const bool visible_only : {true, false}) {
+        if (void* const donor =
+                visual ? first_bool_row_reference(runtime, visual, visible_only) : nullptr)
+            return donor;
+        for (uint32_t i = 0; i < count; ++i) {
+            void* const section = sections + static_cast<std::size_t>(i) * settings_section_size;
+            if (read_u32(section, settings_section_hash_offset) == settings_section_title_hash)
+                continue;
+            if (void* const donor = first_bool_row_reference(runtime, section, visible_only))
+                return donor;
+        }
     }
     return nullptr;
 }
@@ -6774,13 +6969,188 @@ void attach_walk_thunk(void* user) noexcept
 struct SettingsBuildCall {
     struct Switch {
         uint32_t label;
-        uint8_t* value;
+        void* value;
+        bool choice;
+        bool on_off; // a choice row drawn as a switch
     };
     GameUiRuntime* runtime = nullptr;
     void* rows = nullptr;
     std::array<Switch, settings_max_rows> switches{};
     std::size_t row_count = 0u;
+    // Outcome, for the log.
+    bool already_built = false;
+    bool donor_found = false;
+    bool donor_hidden = false;
+    bool choice_donor_missing = false;
+    std::size_t added = 0u;
 };
+
+// --- Selector rows ----------------------------------------------------------
+// Our selector row is a stock enum row whose vtable is replaced by a copy with
+// two methods wrapped: refresh (value and limits from the bound field) and
+// update (the row's fields to the page, on the UI thread, every time the list
+// refreshes). The title draws a selector's value from the text id at +0x58 and
+// the description pane from +0x20, so each option gets its own ids there.
+std::atomic<GameUiRuntime*> g_active_runtime{nullptr};
+// One slot before the methods keeps the class information the title may read.
+// The last table is for the switches.
+std::array<std::array<void*, settings_row_vtable_slots + 1u>, std::size(settings_choice_vtables) + 1u>
+    g_settings_choice_methods{};
+
+struct SettingsChoiceState {
+    uint32_t current = 0u;
+    uint32_t last = 0u;
+    uint32_t label = 0u;
+    uint32_t help = 0u;
+    uint8_t visibility = 0u; // 0 shown, 1 greyed out, 2 hidden
+};
+
+// What an option row should show now, by the address its value is bound to.
+bool settings_choice_state(GameUiRuntime& runtime, void* row, SettingsChoiceState& out) noexcept
+{
+    const void* const bound = read_pointer(row, settings_row_reference_offset + 0x10u);
+    std::lock_guard<std::mutex> guard(runtime.settings_mutex);
+    for (std::size_t i = 0; i < runtime.settings_rows.size(); ++i) {
+        if (bound != static_cast<const void*>(&runtime.settings_choice_values[i]))
+            continue;
+        const auto& entry = runtime.settings_rows[i];
+        if (!entry.active || entry.choices < 2u)
+            return false;
+        out.last = entry.choices - 1u;
+        // The title writes the bound value before it reports a change, and both of its
+        // methods read the row back from it, so it is never behind the row's own number.
+        out.current = static_cast<uint32_t>(
+            std::min<uint64_t>(runtime.settings_choice_values[i], out.last));
+        out.label = entry.option_label[out.current];
+        out.help = entry.option_help[out.current];
+        for (const auto& need : entry.needs) {
+            for (std::size_t k = 0; need.row != 0u && k < runtime.settings_rows.size(); ++k) {
+                const auto& other = runtime.settings_rows[k];
+                if (other.active && other.id == need.row &&
+                    !(need.choices >> std::min<uint64_t>(runtime.settings_choice_values[k], 31u) & 1u))
+                    out.visibility = std::max<uint8_t>(out.visibility, need.hide ? 2u : 1u);
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+template <bool Switch>
+void VISE_CALL settings_choice_refresh_hook(void* row) noexcept
+{
+    GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
+    if (!runtime)
+        return;
+    const auto stock =
+        Switch ? runtime->game.settings_row_refresh : runtime->game.settings_choice_refresh;
+    if (!stock)
+        return;
+    stock(row);
+    SettingsChoiceState state{};
+    if (!settings_choice_state(*runtime, row, state))
+        return;
+    if constexpr (!Switch) {
+        // Current, min, max, step, index, last index: the lent field has its own limits.
+        const uint32_t numbers[]{state.current, 0u, state.last, 1u, state.current, state.last};
+        for (std::size_t i = 0; i < std::size(numbers); ++i)
+            write_u32(row, settings_row_current_offset + i * 4u, numbers[i]);
+    }
+    write_u32(row, settings_row_value_list_offset, settings_list_on_off);
+    write_u32(row, settings_row_label_offset, state.label);
+    write_u32(row, settings_row_help_offset, state.help);
+}
+
+template <bool Switch>
+void VISE_CALL settings_choice_update_hook(void* row, void* path) noexcept
+{
+    GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
+    if (!runtime)
+        return;
+    const auto stock =
+        Switch ? runtime->game.settings_switch_update : runtime->game.settings_choice_update;
+    if (!stock)
+        return;
+    // The title's update turns the row's control on or off by its visibility, so set that first.
+    // Greyed rows still count for the selection; only hidden ones do not.
+    SettingsChoiceState state{};
+    const bool ours = settings_choice_state(*runtime, row, state);
+    if (ours)
+        static_cast<uint8_t*>(row)[settings_row_visibility_offset] = state.visibility;
+    stock(row, path);
+    if (!runtime->game.settings_field_notify || !ours)
+        return;
+    // Writes the field and tells the page, only when the id differs.
+    auto* const bytes = static_cast<uint8_t*>(row);
+    runtime->game.settings_field_notify(bytes + settings_row_label_offset, state.label, path,
+                                        settings_property_label);
+    runtime->game.settings_field_notify(bytes + settings_row_help_offset, state.help, path,
+                                        settings_property_help);
+}
+
+// A stock selector row of this tab with three or more options, and which class it is.
+void* find_settings_choice_donor(GameUiRuntime& runtime, void* rows, std::size_t& kind) noexcept
+{
+    const uint32_t count = read_u32(rows, settings_sections_count_offset);
+    auto* const sections =
+        static_cast<uint8_t*>(read_pointer(rows, settings_sections_array_offset));
+    if (!sections || count > 512u)
+        return nullptr;
+    for (kind = 0u; kind < std::size(settings_choice_vtables); ++kind) {
+        const void* const wanted = reinterpret_cast<void*>(
+            static_cast<uintptr_t>(runtime.image_base + settings_choice_vtables[kind]));
+        for (uint32_t i = 0; i < count; ++i) {
+            void* const section = sections + static_cast<std::size_t>(i) * settings_section_size;
+            const uint32_t row_count = read_u32(section, settings_section_count_offset);
+            auto* const items =
+                static_cast<void* const*>(read_pointer(section, settings_section_rows_offset));
+            if (!items || row_count > 512u)
+                continue;
+            for (uint32_t j = 0; j < row_count; ++j)
+                if (items[j] && read_pointer(items[j], widget_vtable_offset) == wanted)
+                    return items[j];
+        }
+    }
+    return nullptr;
+}
+
+// Whether the row takes a place in the list. The title asks this for every row whenever it lays the
+// list out, and its own answer is about the lent field.
+bool VISE_CALL settings_choice_visibility_hook(void* row) noexcept
+{
+    auto& visibility = static_cast<uint8_t*>(row)[settings_row_visibility_offset];
+    SettingsChoiceState state{};
+    if (GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
+        runtime && settings_choice_state(*runtime, row, state))
+        visibility = state.visibility;
+    return visibility != 2u;
+}
+
+// kind is an index into settings_choice_vtables, or one past its end for a switch.
+uint32_t settings_choice_vtable(std::size_t kind) noexcept
+{
+    return kind < std::size(settings_choice_vtables) ? settings_choice_vtables[kind]
+                                                     : settings_switch_row_vtable_rva;
+}
+
+void wrap_settings_choice_row(GameUiRuntime& runtime, void* row, std::size_t kind) noexcept
+{
+    auto& methods = g_settings_choice_methods[kind];
+    const bool is_switch = kind == std::size(settings_choice_vtables);
+    const auto* const stock = reinterpret_cast<void* const*>(
+        static_cast<uintptr_t>(runtime.image_base + settings_choice_vtable(kind)));
+    for (std::size_t i = 0; i < methods.size(); ++i)
+        methods[i] = stock[static_cast<std::ptrdiff_t>(i) - 1];
+    methods[1u + 0x38u / 8u] = is_switch
+                                   ? reinterpret_cast<void*>(&settings_choice_refresh_hook<true>)
+                                   : reinterpret_cast<void*>(&settings_choice_refresh_hook<false>);
+    methods[1u + 0x40u / 8u] = reinterpret_cast<void*>(&settings_choice_visibility_hook);
+    methods[1u + 0x48u / 8u] = is_switch
+                                   ? reinterpret_cast<void*>(&settings_choice_update_hook<true>)
+                                   : reinterpret_cast<void*>(&settings_choice_update_hook<false>);
+    void* const table = &methods[1];
+    std::memcpy(static_cast<uint8_t*>(row) + widget_vtable_offset, &table, sizeof(table));
+}
 
 void settings_build_thunk(void* user) noexcept
 {
@@ -6790,25 +7160,41 @@ void settings_build_thunk(void* user) noexcept
     if (!game.settings_section_find || !game.settings_row_maker ||
         !game.settings_row_refresh || !game.settings_row_visibility)
         return;
-    if (find_settings_section(call.rows, settings_section_title_hash))
+    if (find_settings_section(call.rows, settings_section_title_hash)) {
+        call.already_built = true;
         return; // already built for this list
+    }
 
-    void* const visual = find_settings_section(call.rows, settings_visual_effects_section);
-    void* const donor = visual ? first_bool_row_reference(runtime, visual) : nullptr;
-    if (!donor)
-        return;
-
-    // 0x239E120 may relocate the section array. Keep only the bool field
-    // metadata, never its storage address. The new section sorts last.
+    // 0x239E120 may relocate the section array. Keep only the lent fields'
+    // metadata, never their storage address. The new section sorts last.
     struct Reference {
         void* field;
         void* type;
-        uint8_t* value;
+        void* value;
     };
     static_assert(sizeof(Reference) == 0x18u);
     constexpr auto value_offset = settings_row_reference_offset + offsetof(Reference, value);
-    const auto* const source = static_cast<const uint8_t*>(donor) + settings_row_reference_offset;
-    const Reference metadata{read_pointer(source, 0), read_pointer(source, 8), nullptr};
+    const auto metadata_of = [](const void* donor) noexcept {
+        const auto* const source =
+            static_cast<const uint8_t*>(donor) + settings_row_reference_offset;
+        return Reference{read_pointer(source, 0), read_pointer(source, 8), nullptr};
+    };
+    bool switches = false;
+    bool choices = false;
+    for (std::size_t i = 0; i < call.row_count; ++i)
+        (call.switches[i].choice && !call.switches[i].on_off ? choices : switches) = true;
+    std::size_t choice_kind = 0u;
+    void* const donor = switches ? find_settings_donor(runtime, call.rows) : nullptr;
+    void* const choice_donor =
+        choices ? find_settings_choice_donor(runtime, call.rows, choice_kind) : nullptr;
+    call.choice_donor_missing = choices && !choice_donor;
+    call.donor_found = donor || choice_donor;
+    if (!call.donor_found)
+        return;
+    call.donor_hidden =
+        read_u8(donor ? donor : choice_donor, settings_row_visibility_offset) != 0u;
+    const Reference switch_metadata = donor ? metadata_of(donor) : Reference{};
+    const Reference choice_metadata = choice_donor ? metadata_of(choice_donor) : Reference{};
     uint32_t key[]{settings_section_title_hash, 0u};
     void* const section = game.settings_section_find(call.rows, key);
     if (!section)
@@ -6816,21 +7202,48 @@ void settings_build_thunk(void* user) noexcept
 
     for (std::size_t i = 0; i < call.row_count; ++i) {
         const auto& item = call.switches[i];
-        Reference reference = metadata;
+        const bool selector = item.choice && !item.on_off;
+        void* const lender = selector ? choice_donor : donor;
+        if (!lender)
+            continue;
+        Reference reference = selector ? choice_metadata : switch_metadata;
         reference.value = item.value;
         void* const row = game.settings_row_maker(&reference);
         // Switch commit (0x23A3910) writes through row+0x50 before it
         // dispatches value_change. Never publish a stock-bound switch.
-        if (!row || row == donor || read_pointer(row, value_offset) != item.value)
+        if (!row || row == lender || read_pointer(row, value_offset) != item.value)
             continue;
-        game.settings_row_refresh(row); // current value +0x68, default +0x69
+        if (item.choice) {
+            const std::size_t kind = selector ? choice_kind : std::size(settings_choice_vtables);
+            if (read_pointer(row, widget_vtable_offset) !=
+                reinterpret_cast<void*>(
+                    static_cast<uintptr_t>(runtime.image_base + settings_choice_vtable(kind))))
+                continue;
+            wrap_settings_choice_row(runtime, row, kind);
+            selector ? settings_choice_refresh_hook<false>(row)
+                     : settings_choice_refresh_hook<true>(row);
+            write_u32(row, settings_row_note_offset, 0u);
+            write_u32(row, settings_row_note_offset + 4u, 0u);
+            write_u32(row, settings_row_template_offset,
+                      selector ? settings_template_selector : settings_template_switch);
+        } else {
+            game.settings_row_refresh(row); // current value +0x68, default +0x69
+        }
         game.settings_row_visibility(row);
+        // The title just applied the donor field's platform condition. It says
+        // nothing about our row, and a section with only hidden rows is dropped.
+        SettingsChoiceState state{};
+        static_cast<uint8_t*>(row)[settings_row_visibility_offset] =
+            item.choice && settings_choice_state(runtime, row, state) ? state.visibility : 0u;
         // The factory seeds these from the field. Rows sort by descending priority.
         write_u32(row, settings_row_priority_offset, static_cast<uint32_t>(call.row_count - i));
-        write_u32(row, settings_row_label_offset, item.label);
-        write_u32(row, settings_row_help_offset, 0u);
+        if (!item.choice) {
+            write_u32(row, settings_row_label_offset, item.label);
+            write_u32(row, settings_row_help_offset, 0u);
+        }
         if (!push_settings_row(runtime, section, row))
             break;
+        ++call.added;
     }
 }
 
@@ -6845,15 +7258,45 @@ void inject_settings_rows(GameUiRuntime& runtime, void* rows) noexcept
             return;
         for (std::size_t i = 0; i < runtime.settings_rows.size(); ++i) {
             const auto& row = runtime.settings_rows[i];
-            if (row.active)
-                build.switches[build.row_count++] = {row.label, &runtime.settings_values[i]};
+            if (row.active && row.choices)
+                build.switches[build.row_count++] = {row.label, &runtime.settings_choice_values[i],
+                                                     true, row.on_off};
+            else if (row.active)
+                build.switches[build.row_count++] = {row.label, &runtime.settings_values[i], false, false};
         }
     }
-    if (build.row_count && invoke_guarded(settings_build_thunk, &build).faulted) {
+    if (!build.row_count)
+        return;
+    if (invoke_guarded(settings_build_thunk, &build).faulted) {
         runtime.settings_ready.store(false, std::memory_order_release);
         report(runtime, "game ui settings rows: builder faulted; Settings rows are off until "
                         "the game restarts");
+        return;
     }
+    // Say what happened, once per outcome: a missing section left no trace before.
+    if (build.already_built)
+        return;
+    const uint32_t outcome = 1u + static_cast<uint32_t>(build.added) * 4u +
+                             (build.donor_found ? 1u : 0u) + (build.donor_hidden ? 2u : 0u);
+    if (runtime.settings_last_outcome.exchange(outcome, std::memory_order_acq_rel) == outcome)
+        return;
+    char line[192]{};
+    if (build.choice_donor_missing)
+        std::snprintf(line, sizeof(line),
+                      "game ui settings rows: tab 0x%08X has no stock selector to copy; %u of %u rows added",
+                      static_cast<unsigned>(read_u32(rows, settings_rows_tab_offset)),
+                      static_cast<unsigned>(build.added), static_cast<unsigned>(build.row_count));
+    else if (!build.donor_found)
+        std::snprintf(line, sizeof(line),
+                      "game ui settings rows: tab 0x%08X has no stock switch to copy; section not added",
+                      static_cast<unsigned>(read_u32(rows, settings_rows_tab_offset)));
+    else
+        std::snprintf(line, sizeof(line),
+                      "game ui settings rows: tab 0x%08X built, %u of %u rows added (copied a %s row)",
+                      static_cast<unsigned>(read_u32(rows, settings_rows_tab_offset)),
+                      static_cast<unsigned>(build.added), static_cast<unsigned>(build.row_count),
+                      build.donor_hidden ? "hidden" : "visible");
+    report(runtime, line);
 }
 
 // Phone: a guarded writer for the script-heap objects the phone's own script
@@ -15884,6 +16327,37 @@ vise_status_t VISE_CALL api_settings_row_poll(
     return settings_row_poll_impl(*runtime, id, out_value, out_changed);
 }
 
+vise_status_t VISE_CALL api_settings_choice_add(
+    void* ctx,
+    uint32_t section,
+    const char* label,
+    const char* const* options,
+    const char* const* descriptions,
+    uint32_t count,
+    int32_t value,
+    uint32_t* out_id) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    if (!runtime)
+        return VISE_ERR_INVALID_ARG;
+    return settings_choice_add_impl(*runtime, section, label, options, descriptions, count, value,
+                                    out_id);
+}
+
+vise_status_t VISE_CALL api_settings_row_needs(
+    void* ctx, uint32_t id, uint32_t other_id, uint32_t choice_mask) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    return runtime ? settings_row_needs_impl(*runtime, id, other_id, choice_mask)
+                   : VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL api_settings_row_set(void* ctx, uint32_t id, int32_t value) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    return runtime ? settings_row_set_impl(*runtime, id, value) : VISE_ERR_INVALID_ARG;
+}
+
 vise_status_t VISE_CALL api_settings_page_create(
     void* ctx, const char* title, uint32_t* out_page_id) noexcept
 {
@@ -21092,7 +21566,6 @@ uint64_t game_ui_picture_key(std::string_view name) noexcept
 
 namespace {
 
-std::atomic<GameUiRuntime*> g_active_runtime{nullptr};
 GameUiPictureTrampolines g_picture_trampolines{};
 
 bool find_picture_by_key(
@@ -24545,8 +25018,27 @@ extern "C" int VISE_CALL game_ui_settings_section_count(
     if (!original)
         return 0;
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
+    if (runtime && rows) {
+        // First few distinct tabs opened, to show the hook runs and which tab it saw.
+        const uint32_t tab = read_u32(rows, settings_rows_tab_offset);
+        for (auto& seen : runtime->settings_tabs_seen) {
+            uint32_t expected = 0u;
+            if (seen.load(std::memory_order_acquire) == tab)
+                break;
+            if (seen.compare_exchange_strong(expected, tab, std::memory_order_acq_rel)) {
+                char line[128]{};
+                std::snprintf(line, sizeof(line),
+                              "game ui settings rows: Settings tab 0x%08X opened (ready=%d)",
+                              static_cast<unsigned>(tab),
+                              runtime->settings_ready.load(std::memory_order_acquire) ? 1 : 0);
+                report(*runtime, line);
+                break;
+            }
+        }
+    }
     if (runtime && runtime->settings_ready.load(std::memory_order_acquire) && rows &&
-        read_u32(rows, settings_rows_tab_offset) == settings_display_tab)
+        read_u32(rows, settings_rows_tab_offset) ==
+            runtime->settings_tab.load(std::memory_order_acquire))
         inject_settings_rows(*runtime, rows);
 
     // 0x239E0A0 sorts sections and rows, marks each nonempty section visible
@@ -24571,17 +25063,59 @@ extern "C" void VISE_CALL game_ui_settings_value_change(void* page, void* addres
             if ((addr >= int_base && addr < int_end) || (addr >= flt_base && addr < flt_end))
                 return; // Owned by a custom Settings Page; never forward to title settings block.
         }
-        std::lock_guard<std::mutex> guard(runtime->settings_mutex);
+        bool ours = false;
+        bool choice_changed = false;
+        std::unique_lock<std::mutex> guard(runtime->settings_mutex);
         for (std::size_t i = 0; i < runtime->settings_rows.size(); ++i) {
-            if (address != static_cast<void*>(&runtime->settings_values[i]))
+            const bool choice =
+                address == static_cast<void*>(&runtime->settings_choice_values[i]);
+            if (!choice && address != static_cast<void*>(&runtime->settings_values[i]))
                 continue;
-            if (runtime->settings_rows[i].active) {
+            if (runtime->settings_rows[i].active &&
+                choice == (runtime->settings_rows[i].choices != 0u)) {
                 runtime->settings_rows[i].changed = true;
                 runtime->settings_rows[i].value =
                     *static_cast<const uint8_t*>(address);
             }
             // A live switch can outlast removal or a disabled builder.
             // Its byte never belongs to the title's settings block.
+            ours = true;
+            choice_changed = choice;
+            break;
+        }
+        guard.unlock(); // the row update below takes it again
+        if (ours) {
+            // The title ends a change by updating the selected row, which moves a selector to its
+            // new value. For a setting others depend on it marks the page instead, and the next
+            // tick lays out the whole list. Ours can grey out or hide each other, so do both.
+            //
+            // The description pane is different: the title copies it from the selected row when
+            // the selection moves, because a stock row's description never changes. A selector of
+            // ours has one description per option, so ask for that copy again.
+            struct Update {
+                void (*run)(void*);
+                void (*details)(void*);
+                void (*refresh)(void*);
+                void* page;
+            } update{runtime->game.settings_rows_update,
+                     choice_changed ? runtime->game.settings_details : nullptr,
+                     choice_changed ? runtime->game.settings_page_refresh : nullptr, page};
+            if (update.run && page &&
+                invoke_guarded(
+                    [](void* user) noexcept {
+                        const auto& call = *static_cast<Update*>(user);
+                        call.run(call.page);
+                        if (call.details)
+                            call.details(call.page);
+                        if (call.refresh)
+                            call.refresh(call.page);
+                    },
+                    &update)
+                    .faulted) {
+                runtime->game.settings_rows_update = nullptr;
+                report(*runtime, "game ui settings rows: row update faulted; new values show after "
+                                 "the tab is reopened");
+            }
             return;
         }
     }
@@ -26808,6 +27342,9 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.pause_row_add = &api_pause_row_add;
     api.pause_row_remove = &api_pause_row_remove;
     api.pause_close = &api_pause_close;
+    api.settings_choice_add = &api_settings_choice_add;
+    api.settings_row_set = &api_settings_row_set;
+    api.settings_row_needs = &api_settings_row_needs;
     api.settings_section_add = &api_settings_section_add;
     api.settings_section_remove = &api_settings_section_remove;
     api.settings_row_add = &api_settings_row_add;
@@ -27256,6 +27793,7 @@ bool init_game_ui(
         std::lock_guard<std::mutex> guard(runtime.settings_mutex);
         runtime.settings_rows.fill({});
         runtime.settings_values.fill(0u);
+        runtime.settings_choice_values.fill(0u);
         runtime.settings_section_id = 0u;
         runtime.settings_section_active = false;
         runtime.settings_section_name.clear();
@@ -27442,6 +27980,30 @@ bool init_game_ui(
                            image_size)) {
         fill_settings_symbols(image_base, runtime.game);
         runtime.settings_symbols_ok = true;
+        uint32_t choice_verified = 0u;
+        uint32_t choice_missing = 0u;
+        if (verify_symbols(settings_choice_symbols, std::size(settings_choice_symbols), image_base,
+                           image_size, choice_verified, choice_missing) &&
+            verify_data_checks(settings_choice_data_checks, std::size(settings_choice_data_checks),
+                               image_base, image_size)) {
+            const auto at = [image_base](uint32_t rva) {
+                return reinterpret_cast<void*>(static_cast<uintptr_t>(image_base + rva));
+            };
+            runtime.game.settings_choice_refresh = reinterpret_cast<void (*)(void*)>(at(0x23A3550u));
+            runtime.game.settings_choice_update =
+                reinterpret_cast<void (*)(void*, void*)>(at(0x23A3770u));
+            runtime.game.settings_switch_update =
+                reinterpret_cast<void (*)(void*, void*)>(at(0x23A3B40u));
+            runtime.game.settings_field_notify =
+                reinterpret_cast<void (*)(void*, uint32_t, void*, uint32_t)>(at(0x23A38E0u));
+            runtime.game.settings_rows_update =
+                reinterpret_cast<void (*)(void*)>(at(0x23ACC70u));
+            runtime.game.settings_page_refresh =
+                reinterpret_cast<void (*)(void*)>(at(0x23A5D10u));
+            runtime.game.settings_details =
+                reinterpret_cast<void (*)(void*)>(at(0x239B480u));
+            runtime.settings_choice_ok = true;
+        }
     }
 
     uint32_t settings_pages_verified = 0u;
