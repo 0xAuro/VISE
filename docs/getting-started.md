@@ -87,7 +87,7 @@ Launch the game normally. On Windows, the F4 menu renders in a click-through D3D
 
 `enable_overlay` controls the core's separate DX12 overlay for plugin UI and HUD drawing. The F4 menu can use its D3D11 window with either setting. That window is created with `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` and stays hidden until the menu is opened, so Proton/Wine does not put an empty "VISE Menu Overlay" popup on the taskbar at launch. Under Wine/Proton, `enable_overlay = false` keeps the window hidden until you open the menu. `[vise]` `menu_window = hidden` does the same on every host.
 
-Scripts that use the UI kit share one Mods page. By default, **F7** or **LB + RB** opens it. To use another key, add `mods_key` to the `[luau]` section of `vise.ini` and restart the game.
+Scripts that use the UI kit share one Mods page. By default, **F7** or **RB + D-Pad Down** opens it. To use another key, add `mods_key` to the `[luau]` section of `vise.ini` and restart the game.
 
 ```ini
 [luau]
@@ -98,7 +98,7 @@ Use this example only if **F9** is free. The Delivery Run example already uses *
 
 Avoid menu controls (arrows, Enter, Backspace, Space, F, Q and E). These controls and unknown names leave the last valid setting in place, or **F7** if there is none. Write `SEMICOLON` for the semicolon key because `;` starts a comment.
 
-Remove existing `UI.mods_key` assignments from scripts that should use the shared [UI kit](ui/kit.md#one-mods-menu-for-every-mod) setting. A script can still override the key before registration. **LB + RB**, the trainer and individual mod shortcuts keep their own bindings.
+Remove existing `UI.mods_key` assignments from scripts that should use the shared [UI kit](ui/kit.md#one-mods-menu-for-every-mod) setting. A script can still override the key before registration. **RB + D-Pad Down**, the trainer and individual mod shortcuts keep their own bindings.
 
 ### Controls (Keyboard, Xbox XInput & PlayStation DualSense SDL3)
 
