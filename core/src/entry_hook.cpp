@@ -277,6 +277,30 @@ const char* plan_entry_hook(std::span<const uint8_t> code, std::uintptr_t target
     using Flow = EntryInsn::Flow;
     plan = EntryPlan{};
 
+    // Only complete, canonical detours are chainable. The site still receives
+    // exactly five bytes; the previous destination is copied into our trampoline.
+    std::uintptr_t previous = 0u;
+    std::size_t detour_length = 0u;
+    if (code.size() >= 5u && code[0] == 0xE9u) {
+        int32_t displacement = 0;
+        std::memcpy(&displacement, code.data() + 1u, sizeof(displacement));
+        previous = target + 5u + static_cast<std::uintptr_t>(displacement);
+        detour_length = 5u;
+    } else if (code.size() >= abs_jmp_len && code[0] == 0xFFu && code[1] == 0x25u &&
+               code[2] == 0u && code[3] == 0u && code[4] == 0u && code[5] == 0u) {
+        std::memcpy(&previous, code.data() + 6u, sizeof(previous));
+        detour_length = abs_jmp_len;
+    }
+    if (detour_length != 0u) {
+        if (previous == 0u || (previous >= target && previous - target < detour_length))
+            return "the existing detour jumps into its own bytes";
+        put_abs_jmp(plan.code.data(), previous);
+        plan.code_len = abs_jmp_len;
+        plan.moved_len = detour_length;
+        plan.checked_len = detour_length;
+        return nullptr;
+    }
+
     struct Moved {
         EntryInsn insn;
         std::size_t offset;
@@ -576,6 +600,16 @@ EntryHookResult EntryHook::install(void* target, void* detour, std::span<const u
     if (const char* reason = plan_entry_hook(std::span(snapshot).first(readable), address,
                                              reinterpret_cast<std::uintptr_t>(trampoline), plan))
         return refuse(EntryHookResult::unsupported, reason);
+    if (snapshot[0] == 0xE9u ||
+        (readable >= 14u && snapshot[0] == 0xFFu && snapshot[1] == 0x25u &&
+         snapshot[2] == 0u && snapshot[3] == 0u && snapshot[4] == 0u && snapshot[5] == 0u)) {
+        std::uintptr_t previous_target = 0u;
+        std::memcpy(&previous_target, plan.code.data() + 6u, sizeof(previous_target));
+        if (previous_target == reinterpret_cast<std::uintptr_t>(detour) ||
+            code_bytes_at(reinterpret_cast<void*>(previous_target), 1u) == 0u)
+            return refuse(EntryHookResult::unsupported,
+                          "the existing detour target is invalid or already this hook");
+    }
     std::memcpy(trampoline, plan.code.data(), plan.code_len);
     if (!block.make_executable(code_bytes))
         return refuse(EntryHookResult::no_memory, "the hook's stub could not be made executable");
