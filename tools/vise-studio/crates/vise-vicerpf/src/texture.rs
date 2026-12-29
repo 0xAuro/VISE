@@ -19,6 +19,7 @@ use vicerpf_core::platform::{Format, Place, Platform};
 
 /// Same marker vicerpf's convert path uses for layouts it does not read.
 #[derive(Debug)]
+#[allow(dead_code)] // Kept for upstream conversion helpers.
 pub(crate) struct NotRead(pub &'static str);
 
 impl std::fmt::Display for NotRead {
@@ -31,6 +32,8 @@ impl std::error::Error for NotRead {}
 
 /// One texture of a dictionary.
 pub struct Texture {
+    /// Exact name-record key when the resource stores a hash instead of text.
+    pub name_hash: Option<u64>,
     pub name: String,
     pub width: u32,
     pub height: u32,
@@ -67,16 +70,22 @@ pub fn empty_dictionary(d: &[u8], virt: usize) -> bool {
 
 /// The textures of a decoded `.ztd` entry of `platform` whose virtual block is `virt` bytes.
 pub fn dictionary(platform: &'static Platform, d: &[u8], virt: usize) -> Result<Vec<Texture>> {
+    dictionary_at(platform, d, virt, 0)
+}
+
+/// Read an embedded dictionary without rebasing resource pointers or physical data.
+pub fn dictionary_at(platform: &'static Platform, d: &[u8], virt: usize, base: usize) -> Result<Vec<Texture>> {
+    ensure!(virt <= d.len(), "virtual block past the end");
     let v = |p: u64| -> Result<usize> {
         ensure!((0x5000_0000..0x5000_0000 + virt as u64).contains(&p), "pointer 0x{p:x} is not in the virtual block");
         Ok((p - 0x5000_0000) as usize)
     };
-    let n = u16_(d, 0x38)? as usize;
+    let n = u16_(d, base + 0x38)? as usize;
     if n == 0 {
         return Ok(Vec::new());
     }
-    ensure!(u16_(d, 0x28)? as usize == n, "hash and texture counts differ");
-    let texs = v(u64_(d, 0x30)?)?;
+    ensure!(u16_(d, base + 0x28)? as usize == n, "hash and texture counts differ");
+    let texs = v(u64_(d, base + 0x30)?)?;
     let mut out = Vec::with_capacity(n);
     // headers may name the same pixels and names: how much all of them together may copy, so a small file stays small
     let mut left = d.len().saturating_mul(8);
@@ -101,7 +110,8 @@ pub fn dictionary(platform: &'static Platform, d: &[u8], virt: usize) -> Result<
         let pixels = at.checked_add(size).and_then(|end| d.get(at..end)).with_context(|| format!("texture {i}: pixels past the end"))?;
         left = left.checked_sub(size).context("the textures' pixels take up more than the file could hold")?;
         out.push(Texture {
-            name: if name.is_empty() { format!("0x{:08x}", u32_(d, v(u64_(d, 0x20)?)? + 4 * i)?) } else { name },
+            name_hash: (np != 0).then(|| v(np).ok().and_then(|p| u64_(d, p + 8).ok())).flatten(),
+            name: if name.is_empty() { format!("0x{:08x}", u32_(d, v(u64_(d, base + 0x20)?)? + 4 * i)?) } else { name },
             width,
             height,
             depth: (u16_(d, t + 0x3C)? as u32).max(1),
@@ -293,6 +303,17 @@ pub(crate) fn decode(dxgi: u32, w: u32, h: u32, lv: &[u8]) -> Result<Image> {
 /// more than one channel or one, DXGI 10 and 41).
 pub fn pixels(t: &Texture, lv0: &[u8]) -> Result<Image> {
     decode(t.format.dxgi, t.width, t.height, lv0)
+}
+
+/// Decode only the best stored mip at or below the viewport cap, avoiding
+/// full-resolution detiling and BC decompression for large model textures.
+pub fn preview_pixels(t: &Texture, max_dim: u32) -> Result<(Image, u32)> {
+    let (places, pat, elem) = chain(t)?;
+    let mip = (0..places.len()).find(|&i| (t.width >> i.min(31)).max(t.height >> i.min(31)).max(1) <= max_dim.max(1)).unwrap_or(places.len() - 1);
+    let p = &places[mip];
+    let data = detile(&t.data[p.off as usize..(p.off + p.len) as usize], p, pat, elem);
+    let image = decode(t.format.dxgi, (t.width >> mip.min(31)).max(1), (t.height >> mip.min(31)).max(1), &data)?;
+    Ok((image, mip as u32))
 }
 
 /// Level 0 as PNG, in the form that keeps every stored bit: 16-bit grey for R16, 16-bit RGBA for
@@ -647,6 +668,7 @@ pub fn encode_stored(header: &[u8], stored: Option<&[u8]>, img: &Image) -> Resul
     let platform = &vicerpf_core::platform::XBOX_SERIES;
     let t = Texture {
         name: "texture".into(),
+        name_hash: None,
         width: u16_(header, 0x38)? as u32,
         height: u16_(header, 0x3A)? as u32,
         depth: 1,
@@ -784,15 +806,18 @@ pub(crate) fn dds_form(d: &[u8], like: &str) -> Result<DdsForm> {
 }
 
 /// `image` as a DDS file with one level, in a format of the game's ped pictures: `BC5` or `BC1`.
+#[allow(dead_code)] // Kept for upstream conversion helpers.
 pub(crate) fn one_level(image: &Image, dxgi: u32) -> Result<Vec<u8>> {
     let platform = vicerpf_core::platform::XBOX_SERIES.stores;
-    let t = Texture { name: String::new(), width: image.width, height: image.height, depth: 1, kind: 1, levels: 1, format: (platform.format)(dxgi as u8), tile_mode: 0, platform, data: Vec::new(), at: 0 };
+    let t = Texture { name_hash: None, name: String::new(), width: image.width, height: image.height, depth: 1, kind: 1, levels: 1, format: (platform.format)(dxgi as u8), tile_mode: 0, platform, data: Vec::new(), at: 0 };
     Ok(dds(&t, &[encode(dxgi, image)?]))
 }
 
 /// BC5_UNORM (red and green), that of the bumps.
+#[allow(dead_code)] // Kept for upstream conversion helpers.
 pub(crate) const BC5: u32 = 83;
 /// BC1_UNORM, one of the two of the masks.
+#[allow(dead_code)] // Kept for upstream conversion helpers.
 pub(crate) const BC1: u32 = 71;
 
 /// `t`'s stored bytes in `entry` replaced by `levels` (`read_dds`) as they are, without decoding. Levels

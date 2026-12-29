@@ -36,7 +36,7 @@
 //! root and the maps were read (earlier builds): it starts at the first block and shows maps as hex,
 //! and is applied that way. A `block` that is not the root's block is refused.
 
-pub(crate) mod build;
+pub mod build;
 pub(crate) mod resource;
 
 use crate::psin::Dict;
@@ -575,6 +575,7 @@ impl<'a> Doc<'a> {
 
     /// The values from the root, or (`old`) as XML without `block` has them (`apply` walks them with its XML).
     #[cfg(test)]
+    #[allow(dead_code)] // Upstream test traversal helper.
     fn walk(&self, old: bool) -> Result<Out<'static>> {
         let (t, at) = if old { self.first() } else { self.root.map(|r| (r.0, r.1)) }.context("this PSIN file is not of the kind whose data converts")?;
         let mut out = Out { xml: None, leaves: Vec::new(), cost: 0, old, #[cfg(test)] seen: Vec::new(), arrays: None, maps: Vec::new(), keys: Vec::new(), links: 0, texts: 0, reads: HashMap::new() };

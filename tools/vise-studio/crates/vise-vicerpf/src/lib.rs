@@ -20,3 +20,6 @@ pub mod ttpf;
 mod world;
 
 pub use vicerpf_core;
+
+// Share the bridge XML parser with its desktop consumer.
+pub use roxmltree;

@@ -19,7 +19,8 @@
 //! aabb_max         [f32; 3]
 //! ```
 //!
-//! No trailing bytes. Strings longer than `u16::MAX` are rejected.
+//! Optional flag bit3 adds the submesh table documented on [`Submesh`].
+//! No other trailing bytes. Strings longer than `u16::MAX` are rejected.
 
 use crate::{StudioError, StudioResult};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,19 @@ const VERSION: u16 = 1;
 const FLAG_NORMALS: u32 = 1 << 0;
 const FLAG_UVS: u32 = 1 << 1;
 const FLAG_SKIN: u32 = 1 << 2;
+const FLAG_SUBMESHES: u32 = 1 << 3;
+
+/// Optional VMESH1 flag 0x8 extension after aabb_max: u32 count, then each
+/// { u32 index_start, u32 index_count, u16+UTF8 name, u16+UTF8 material }.
+/// Indices address the combined vertex buffer; starts/counts are index units.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Submesh {
+    pub index_start: u32,
+    pub index_count: u32,
+    pub name: String,
+    pub material: String,
+}
 
 /// Interchange mesh. Positions and normals are Z-up, right-handed, meters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,7 +151,32 @@ impl MeshBuffers {
         Ok(w.buf)
     }
 
+    pub fn to_vmesh1_bytes_with_submeshes(&self, submeshes: &[Submesh]) -> StudioResult<Vec<u8>> {
+        validate_submeshes(submeshes, self.indices.len())?;
+        let mut bytes = self.to_vmesh1_bytes()?;
+        let flags = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) | FLAG_SUBMESHES;
+        bytes[8..12].copy_from_slice(&flags.to_le_bytes());
+        let mut w = Writer { buf: bytes };
+        w.u32(
+            submeshes
+                .len()
+                .try_into()
+                .map_err(|_| StudioError::invalid_argument("too many submeshes"))?,
+        );
+        for sub in submeshes {
+            w.u32(sub.index_start);
+            w.u32(sub.index_count);
+            w.str(&sub.name)?;
+            w.str(&sub.material)?;
+        }
+        Ok(w.buf)
+    }
+
     pub fn from_vmesh1_bytes(bytes: &[u8]) -> StudioResult<Self> {
+        Self::from_vmesh1_bytes_with_submeshes(bytes).map(|(mesh, _)| mesh)
+    }
+
+    pub fn from_vmesh1_bytes_with_submeshes(bytes: &[u8]) -> StudioResult<(Self, Vec<Submesh>)> {
         let mut r = Reader::new(bytes);
         let magic = r.bytes(6)?;
         if magic != MAGIC {
@@ -151,9 +190,11 @@ impl MeshBuffers {
             .with_offset(6));
         }
         let flags = r.u32()?;
-        if flags & !(FLAG_NORMALS | FLAG_UVS | FLAG_SKIN) != 0 {
-            return Err(StudioError::invalid_format(format!("unknown VMESH1 flags {flags:#x}"))
-                .with_offset((r.offset - 4) as u64));
+        if flags & !(FLAG_NORMALS | FLAG_UVS | FLAG_SKIN | FLAG_SUBMESHES) != 0 {
+            return Err(
+                StudioError::invalid_format(format!("unknown VMESH1 flags {flags:#x}"))
+                    .with_offset((r.offset - 4) as u64),
+            );
         }
         let lod = r.u32()?;
         let name = r.str()?;
@@ -186,6 +227,22 @@ impl MeshBuffers {
         }
         let aabb_min = r.f32x3()?;
         let aabb_max = r.f32x3()?;
+        let mut submeshes = Vec::new();
+        if flags & FLAG_SUBMESHES != 0 {
+            let count = r.u32()? as usize;
+            if count > r.remaining() / 12 {
+                return Err(StudioError::invalid_format("truncated submesh table"));
+            }
+            for _ in 0..count {
+                submeshes.push(Submesh {
+                    index_start: r.u32()?,
+                    index_count: r.u32()?,
+                    name: r.str()?,
+                    material: r.str()?,
+                });
+            }
+            validate_submeshes(&submeshes, index_count)?;
+        }
         if r.remaining() != 0 {
             return Err(StudioError::invalid_format(format!(
                 "{} trailing VMESH1 bytes",
@@ -207,8 +264,31 @@ impl MeshBuffers {
             aabb_max,
         };
         mesh.validate()?;
-        Ok(mesh)
+        Ok((mesh, submeshes))
     }
+}
+
+fn validate_submeshes(subs: &[Submesh], index_count: usize) -> StudioResult<()> {
+    let mut end = 0usize;
+    for sub in subs {
+        if sub.index_start as usize != end || sub.index_count % 3 != 0 || sub.index_count == 0 {
+            return Err(StudioError::invalid_argument(
+                "submeshes must partition triangles in draw order",
+            ));
+        }
+        end = end
+            .checked_add(sub.index_count as usize)
+            .ok_or_else(|| StudioError::out_of_bounds("submesh range overflow"))?;
+        if end > index_count {
+            return Err(StudioError::out_of_bounds("submesh outside index buffer"));
+        }
+    }
+    if end != index_count {
+        return Err(StudioError::invalid_argument(
+            "submeshes must cover the index buffer",
+        ));
+    }
+    Ok(())
 }
 
 struct Writer {
@@ -249,9 +329,8 @@ impl Writer {
         self.f32(v[3]);
     }
     fn str(&mut self, s: &str) -> StudioResult<()> {
-        let len = u16::try_from(s.len()).map_err(|_| {
-            StudioError::invalid_argument("string longer than u16::MAX")
-        })?;
+        let len = u16::try_from(s.len())
+            .map_err(|_| StudioError::invalid_argument("string longer than u16::MAX"))?;
         self.u16(len);
         self.bytes(s.as_bytes());
         Ok(())
@@ -355,7 +434,11 @@ mod tests {
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             indices: vec![0, 1, 2],
             joints: vec![[0, 1, 0, 0], [0, 1, 0, 0], [2, 0, 0, 0]],
-            weights: vec![[1.0, 0.0, 0.0, 0.0], [0.5, 0.5, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+            weights: vec![
+                [1.0, 0.0, 0.0, 0.0],
+                [0.5, 0.5, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+            ],
             aabb_min: [0.0, 0.0, 0.0],
             aabb_max: [1.0, 1.5, 0.25],
         }
@@ -385,6 +468,38 @@ mod tests {
             MeshBuffers::from_vmesh1_bytes(&extra).unwrap_err().kind,
             crate::StudioErrorKind::InvalidFormat
         );
+    }
+
+    #[test]
+    fn submesh_extension_roundtrip_and_range_validation() {
+        let mut mesh = sample();
+        mesh.indices.extend([2, 1, 0]);
+        let subs = vec![
+            Submesh {
+                index_start: 0,
+                index_count: 3,
+                name: "body".into(),
+                material: "paint".into(),
+            },
+            Submesh {
+                index_start: 3,
+                index_count: 3,
+                name: "glass".into(),
+                material: "window".into(),
+            },
+        ];
+        let bytes = mesh.to_vmesh1_bytes_with_submeshes(&subs).unwrap();
+        assert_eq!(
+            MeshBuffers::from_vmesh1_bytes_with_submeshes(&bytes).unwrap(),
+            (mesh.clone(), subs.clone())
+        );
+        for end in bytes.len() - 8..bytes.len() {
+            assert!(MeshBuffers::from_vmesh1_bytes_with_submeshes(&bytes[..end]).is_err());
+        }
+        let mut invalid = subs;
+        invalid[1].index_start = 2;
+        assert!(mesh.to_vmesh1_bytes_with_submeshes(&invalid).is_err());
+        assert!(mesh.to_vmesh1_bytes_with_submeshes(&invalid[..1]).is_err());
     }
 
     #[test]

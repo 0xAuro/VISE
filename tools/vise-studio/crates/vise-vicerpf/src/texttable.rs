@@ -20,7 +20,7 @@
 //!
 //! The keys are 32-bit hashes of the labels (joaat), which are not stored.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::collections::HashMap;
 
 fn rd32(d: &[u8], o: usize) -> Option<u32> {

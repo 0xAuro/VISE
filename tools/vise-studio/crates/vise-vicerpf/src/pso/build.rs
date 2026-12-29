@@ -9,7 +9,7 @@
 //! each region whole structures; an array's capacity is its count; an empty array has no reference; the used size 0,
 //! which is a file nothing is cut from once it is loaded.
 
-use super::{joaat, rd, Doc, Leaf, Member};
+use super::{rd, Doc, Leaf, Member};
 use anyhow::{bail, ensure, Context, Result};
 use roxmltree::Node;
 use std::collections::HashMap;
@@ -29,7 +29,22 @@ struct Made<'a> {
 
 /// The hash a tag or a type name in the XML stands for.
 fn hash(name: &str) -> u32 {
-    name.strip_prefix("_0x").and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or_else(|| joaat(name))
+    name.strip_prefix("_0x").and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or_else(|| metadata_hash(name))
+}
+
+
+// PSO schema identifiers preserve case (CMapData = 0xD3593FA6).
+// Archive names and hash-valued data still use the lowercase game name hash.
+fn metadata_hash(name: &str) -> u32 {
+    let mut h = 0u32;
+    for &c in name.as_bytes() {
+        h = h.wrapping_add(c as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
 }
 
 
@@ -230,7 +245,7 @@ impl<'a> Made<'a> {
 
 /// The PSO resource whose values are those of `xml` (as `pso::to_xml` writes it, with any items), with the schemas of
 /// `donor`: its bytes and its virtual size, which is all of it.
-pub(crate) fn build(donor: &[u8], donor_virt: u64, xml: &str) -> Result<(Vec<u8>, u64)> {
+pub fn build(donor: &[u8], donor_virt: u64, xml: &str) -> Result<(Vec<u8>, u64)> {
     ensure!(!donor.starts_with(b"PSIN") && donor.get(0x10..0x14) == Some(b"0DRP"), "the file to start from is not a PSO resource");
     let x = roxmltree::Document::parse(xml).context("reading the XML")?;
     let mut made = Made { doc: super::resource::parse(donor, donor_virt as usize)?, x: &x, regions: Vec::new(), last: HashMap::new(), total: 0 };

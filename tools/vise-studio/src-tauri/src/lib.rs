@@ -3,6 +3,7 @@
 mod commands;
 mod state;
 mod v3;
+mod v4;
 
 pub use commands::run_self_test;
 pub use state::{APP_NAME, APP_VERSION, GAME_BUILD};
@@ -38,6 +39,8 @@ pub fn run() {
             v3::studio_index_models,
             v3::studio_load_rpf_model_vmesh1,
             v3::studio_inspect_rpf_model,
+            v4::studio_load_model_texture_vimg1,
+            v4::studio_parse_zmap_entities,
             v3::studio_export_rpf_model_glb,
             v3::studio_list_ztd_textures,
             v3::studio_decode_ztd_texture_vimg1,

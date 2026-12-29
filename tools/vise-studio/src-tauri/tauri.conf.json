@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "website.vise.studio",
   "build": {
-    "frontendDist": "../web"
+    "frontendDist": ".frontend-assets"
   },
   "app": {
     "withGlobalTauri": true,

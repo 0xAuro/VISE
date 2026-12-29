@@ -279,6 +279,7 @@ impl Store {
         ensure!(readable(self.platform, t), "DXGI format {}, tile mode {}, {} slices: vicerpf reads a store's textures of one slice, in a format and a tile mode its platform and src/texture.rs lay out", t.dxgi, t.tile_mode, t.array_size);
         let tex = texture::Texture {
             name: format!("{:016x}", t.hash),
+            name_hash: Some(t.hash),
             width: t.width,
             height: t.height,
             depth: 1,

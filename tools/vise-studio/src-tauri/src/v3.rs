@@ -5,7 +5,6 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use vicerpf_core::exe::Exe;
@@ -138,11 +137,18 @@ pub struct ModelHitDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CategoryCounts {
+    pub all: usize, pub vehicles: usize, pub peds: usize, pub props: usize, pub weapons: usize, pub world: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelIndexPage {
     pub total: usize,
     pub offset: usize,
     pub limit: usize,
     pub indexing: bool,
+    pub category_counts: CategoryCounts,
     pub items: Vec<ModelHitDto>,
 }
 
@@ -157,6 +163,9 @@ pub struct ModelDetailDto {
     pub vertex_count: usize,
     pub triangle_count: usize,
     pub bone_count: usize,
+    pub submeshes: Vec<crate::v4::ModelSubmeshDto>,
+    pub bones: Vec<crate::v4::BoneDto>,
+    pub sibling_ztd: Option<String>,
     pub shaders: Vec<String>,
     pub texture_names: Vec<String>,
     pub bounds_min: [f32; 3],
@@ -325,7 +334,7 @@ pub fn extras(state: &StudioState, game: Option<&Path>) -> BootExtras {
         });
     }
     let featured_models = if opened.is_some() {
-        index_models(state, game, Some("all"), None, 0, 1)
+        index_models(state, game, Some("all"), None, 0, 1, None)
             .ok()
             .and_then(|_| state.model_index.lock().ok())
             .and_then(|guard| guard.as_ref().map(|all| featured_from(all)))
@@ -379,7 +388,7 @@ fn featured_from(all: &[IndexedModel]) -> Vec<FeaturedModel> {
     out
 }
 
-pub fn index_models(state: &StudioState, game: &Path, category: Option<&str>, query: Option<&str>, offset: usize, limit: usize) -> Result<ModelIndexPage, String> {
+pub fn index_models(state: &StudioState, game: &Path, category: Option<&str>, query: Option<&str>, offset: usize, limit: usize, hide_lod_variants: Option<bool>) -> Result<ModelIndexPage, String> {
     let session = session(state, game)?;
     let mut cache = state.model_index.lock().map_err(|e| e.to_string())?;
     if cache.is_none() {
@@ -388,6 +397,9 @@ pub fn index_models(state: &StudioState, game: &Path, category: Option<&str>, qu
     let all = cache.as_ref().cloned().unwrap_or_default();
     let cat = category.unwrap_or("all");
     let q = query.unwrap_or("").trim().to_ascii_lowercase();
+    let all: Vec<_> = all.into_iter().filter(|m| !hide_lod_variants.unwrap_or(true) || !crate::v4::is_lod_variant(&m.name)).collect();
+    let count = |cat: &str| all.iter().filter(|m| m.category == cat).count();
+    let category_counts = CategoryCounts { all: all.len(), vehicles: count("vehicles"), peds: count("peds"), props: count("props"), weapons: count("weapons"), world: count("world") };
     let filtered: Vec<_> = all
         .into_iter()
         .filter(|m| cat == "all" || cat.is_empty() || m.category == cat)
@@ -401,6 +413,7 @@ pub fn index_models(state: &StudioState, game: &Path, category: Option<&str>, qu
         offset,
         limit,
         indexing: false,
+        category_counts,
         items,
     })
 }
@@ -410,8 +423,6 @@ const OPEN_PER_CATEGORY: usize = 12;
 
 fn build_model_index(session: &RpfSession) -> Vec<IndexedModel> {
     let names = vise_vicerpf::nameset::bundled();
-    let started = Instant::now();
-    let budget = Duration::from_millis(2800);
     let mut planned: Vec<PlannedArchive> = Vec::new();
     let (primary, extra) = model_roots(&session.game);
     discover_plans(session, names, &primary, &mut planned);
@@ -424,9 +435,6 @@ fn build_model_index(session: &RpfSession) -> Vec<IndexedModel> {
     planned.sort_by(|a, b| b.rank.cmp(&a.rank).then_with(|| a.root.cmp(&b.root)).then_with(|| a.child.cmp(&b.child)));
     let mut hits = Vec::new();
     for cat in ["vehicles", "weapons", "props", "peds", "world"] {
-        if started.elapsed() > budget {
-            break;
-        }
         let mine: Vec<&PlannedArchive> = planned.iter().filter(|p| p.category == cat).collect();
         let share = if mine.is_empty() {
             PER_CATEGORY
@@ -437,7 +445,7 @@ fn build_model_index(session: &RpfSession) -> Vec<IndexedModel> {
         let mut opened = 0usize;
         let mut held: Option<(PathBuf, Archive)> = None;
         for plan in mine {
-            if got >= PER_CATEGORY || opened >= OPEN_PER_CATEGORY || started.elapsed() > budget {
+            if got >= PER_CATEGORY || opened >= OPEN_PER_CATEGORY {
                 break;
             }
             if held.as_ref().is_none_or(|(path, _)| path != &plan.root) {
@@ -895,6 +903,9 @@ pub fn detail_of(name: &str, ext: &str, label: &str, size: u64, bytes: &[u8], vi
         vertex_count,
         triangle_count,
         bone_count,
+        submeshes: crate::v4::submesh_details(ds, bytes, virt),
+        bones: crate::v4::bone_details(ds),
+        sibling_ztd: None,
         shaders,
         texture_names,
         bounds_min,
@@ -903,7 +914,7 @@ pub fn detail_of(name: &str, ext: &str, label: &str, size: u64, bytes: &[u8], vi
 }
 
 pub fn document_of(name: &str, ext: &str, bytes: &[u8], virt: u64) -> Result<RpfDocumentDto, String> {
-let dict = Dict(&|_: u32| None);
+let dict = Dict(&crate::v4::xml_name);
     let (format, text, editable) = if bytes.starts_with(b"PSIN") {
         let parsed = PsinContainer::parse(bytes).map_err(|e| format!("{e:#}"))?;
         let xml = parsed.dom.as_ref().map(|dom| dom.to_xml(&dict)).unwrap_or_default();
@@ -913,6 +924,8 @@ let dict = Dict(&|_: u32| None);
         ("XML (RBF0)".into(), xml, true)
     } else if let Ok(Some(xml)) = pso::to_xml(bytes, virt, &dict) {
         ("XML (PSO)".into(), xml, true)
+    } else if let Some(text) = std::str::from_utf8(bytes).ok().filter(|s| s.trim_start().starts_with('<')) {
+        ("XML (UTF-8)".into(), text.to_string(), true)
     } else if let Some(at) = bytes.windows(5).position(|w| w == b"<?xml" || w == b"<CHan" || w == b"<Item") {
         ("XML (embedded)".into(), String::from_utf8_lossy(&bytes[at..bytes.len().min(at + 4096)]).to_string(), false)
     } else if let Ok(text) = std::str::from_utf8(bytes) {
@@ -1054,10 +1067,21 @@ pub fn stage_model(session: &RpfSession, chain: &[String], entry_index: usize, g
 
 pub fn stage_xml(session: &RpfSession, chain: &[String], entry_index: usize, xml_text: &str) -> Result<StagedChange, String> {
     let (_, entry, bytes, _ext, file) = read_entry(session, chain, entry_index)?;
+    let mut staged_virt = entry.virt;
     let patched = if bytes.starts_with(rbf::MAGIC) {
         rbf::apply(xml_text).map_err(|e| format!("{e:#}"))?
-    } else {
+    } else if bytes.get(0x10..0x14) == Some(b"0DRP") {
+        let (built, virt) = pso::build::build(&bytes, entry.virt, xml_text).map_err(|e| format!("{e:#}"))?;
+        pso::to_xml(&built, virt, &Dict(&crate::v4::xml_name)).map_err(|e| format!("PSO readback: {e:#}"))?.ok_or("compiled PSO has no root")?;
+        staged_virt = virt;
+        built
+    } else if bytes.starts_with(b"PSIN") {
         pso::apply(&bytes, entry.virt, xml_text).map_err(|e| format!("{e:#}"))?
+    } else if std::str::from_utf8(&bytes).is_ok_and(|s| s.trim_start().starts_with('<')) {
+        vise_vicerpf::roxmltree::Document::parse(xml_text).map_err(|e| e.to_string())?;
+        xml_text.as_bytes().to_vec()
+    } else {
+        return Err("donor is not editable PSO, PSIN, RBF or UTF-8 XML".into());
     };
     let size_bytes = patched.len() as u64;
     Ok(StagedChange {
@@ -1075,7 +1099,7 @@ pub fn stage_xml(session: &RpfSession, chain: &[String], entry_index: usize, xml
             name: entry.name,
             hash32: entry.hash32,
             ty: entry.ty,
-            virt: entry.virt,
+            virt: staged_virt,
         }),
     })
 }
@@ -1220,7 +1244,7 @@ fn new_id() -> String {
     format!("stg-{n}")
 }
 
-fn entry_names(exe: &Exe, names: &Names, entry: &Entry) -> (String, String, String) {
+pub(crate) fn entry_names(exe: &Exe, names: &Names, entry: &Entry) -> (String, String, String) {
     let stem = names.get(entry.name).map(|s| s.to_string()).unwrap_or_else(|| format!("{:016x}", entry.name));
     let ext = entry.ty.and_then(|ty| exe.ext(ty)).unwrap_or("").trim_start_matches('.').to_string();
     let file = if ext.is_empty() { stem.clone() } else { format!("{stem}.{ext}") };
@@ -1269,7 +1293,7 @@ fn push_rpf_dir(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn list_ttpf(game: &Path) -> Vec<PathBuf> {
+pub(crate) fn list_ttpf(game: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     walk_ttpf(&game.join("data").join("ttdb"), &mut out, 0);
     let pack = game.join("pack");
@@ -1348,6 +1372,7 @@ pub fn append_real_tests(lines: &mut Vec<String>, state: &StudioState) -> Result
         lines.push("v3 real-file tests skipped (game folder missing)".into());
         return Ok(());
     };
+    eprintln!("self-test: bootstrap real game and catalogue");
     let boot = extras(state, Some(&game));
     if !boot.rpf_unlocked {
         return Err(format!("rpfUnlocked=false {}", boot.rpf_status));
@@ -1373,7 +1398,8 @@ pub fn append_real_tests(lines: &mut Vec<String>, state: &StudioState) -> Result
         }
     }
     for cat in ["vehicles", "weapons", "props", "peds", "world"] {
-        let page = index_models(state, &game, Some(cat), None, 0, 24)?;
+        eprintln!("self-test: catalogue {cat}");
+        let page = index_models(state, &game, Some(cat), None, 0, 24, Some(true))?;
         if page.total == 0 || page.items.is_empty() {
             return Err(format!("studio_index_models {cat} total=0"));
         }
@@ -1407,6 +1433,7 @@ pub fn append_real_tests(lines: &mut Vec<String>, state: &StudioState) -> Result
             }
         }
     }
+    eprintln!("self-test: document decode");
     let mut xml_hit = None;
     for root in ["common.rpf", "data.rpf"] {
         let path = game.join(root);
@@ -1490,6 +1517,8 @@ pub fn append_real_tests(lines: &mut Vec<String>, state: &StudioState) -> Result
             info.texture_count, decoded.width, decoded.height
         ));
     }
+    eprintln!("self-test: v4 materials and placements");
+    crate::v4::append_real_tests(lines, state, &session)?;
     Ok(())
 }
 
@@ -1500,7 +1529,7 @@ pub fn save_or_dialog(out_path: Option<String>, title: &str, file_name: &str, fi
     }
 }
 
-fn game_from(state: &StudioState) -> Result<PathBuf, String> {
+pub(crate) fn game_from(state: &StudioState) -> Result<PathBuf, String> {
     game_dir_of(state)
         .or_else(hint_game)
         .ok_or_else(|| "no game folder (call set_game_folder)".to_string())
@@ -1556,10 +1585,11 @@ pub fn studio_index_models(
     query: Option<String>,
     offset: usize,
     limit: usize,
+    hide_lod_variants: Option<bool>,
     state: tauri::State<'_, StudioState>,
 ) -> Result<ModelIndexPage, String> {
     let game = game_from(&state)?;
-    index_models(&state, &game, category.as_deref(), query.as_deref(), offset, limit)
+    index_models(&state, &game, category.as_deref(), query.as_deref(), offset, limit, hide_lod_variants)
 }
 
 #[tauri::command]
@@ -1573,21 +1603,18 @@ pub fn studio_load_rpf_model_vmesh1(
     let (_a, entry, bytes, _ext, file) = read_entry(&session, &archive_chain, entry_index)?;
     let ds = decode_drawables(&bytes, entry.virt)?;
     let mesh = mesh_from_drawables(&file, &ds)?;
-    let packed = mesh.to_vmesh1_bytes().map_err(|e| e.to_string())?;
+    let packed = mesh.to_vmesh1_bytes_with_submeshes(&crate::v4::submesh_ranges(&ds)).map_err(|e| e.to_string())?;
     Ok(tauri::ipc::Response::new(packed))
 }
 
 #[tauri::command]
 pub fn studio_inspect_rpf_model(
-    archive_chain: Vec<String>,
-    entry_index: usize,
-    state: tauri::State<'_, StudioState>,
+    archive_chain: Vec<String>, entry_index: usize,
+    state: tauri::State<'_, StudioState>, cache: tauri::State<'_, crate::state::TtpfCache>,
 ) -> Result<ModelDetailDto, String> {
     let game = game_from(&state)?;
     let session = session(&state, &game)?;
-    let (_a, entry, bytes, ext, file) = read_entry(&session, &archive_chain, entry_index)?;
-    let ds = decode_drawables(&bytes, entry.virt)?;
-    Ok(detail_of(&file, &ext, &archive_label(&archive_chain), entry.size, &bytes, entry.virt, &ds))
+    crate::v4::inspect_model(&state, &cache, &session, &archive_chain, entry_index)
 }
 
 #[tauri::command]

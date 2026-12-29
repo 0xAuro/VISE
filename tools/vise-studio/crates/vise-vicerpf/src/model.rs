@@ -209,6 +209,7 @@ pub(crate) fn locate(d: &[u8], virt: usize) -> Result<Vec<(usize, Vec<(usize, us
 /// The vertices and meshlets of a decoded model, of every level of detail, or the vertices of a vertex buffer
 /// dictionary when `buffers`: each one's kind, place in `d` and length. The game maps each as one piece, so none may
 /// lie across two memory blocks.
+#[allow(dead_code)] // Kept for upstream conversion helpers.
 pub(crate) fn data_parts(d: &[u8], virt: usize, buffers: bool) -> Result<Vec<(&'static str, usize, usize)>> {
     ensure!(virt <= d.len(), "virtual block past the end");
     let r = R { d, virt };

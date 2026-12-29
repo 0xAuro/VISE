@@ -10,7 +10,7 @@ mod types;
 
 pub use error::{StudioError, StudioErrorKind, StudioResult};
 pub use image::ImageRgba;
-pub use mesh::MeshBuffers;
+pub use mesh::{MeshBuffers, Submesh};
 pub use types::{
     AssetEntry, AssetKind, CarvedChunk, ClipSummary, ConflictStatus, DevBridgeHealthDto,
     DrawableSummary, EntityDefDto, MetaNode, MrfEdge, MrfGraph, MrfNode, PackageResultDto,

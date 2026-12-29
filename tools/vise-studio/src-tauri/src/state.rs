@@ -60,6 +60,7 @@ pub struct StudioState {
     pub session: Mutex<Option<Arc<RpfSession>>>,
     pub model_index: Mutex<Option<Vec<IndexedModel>>>,
     pub staged: Mutex<Vec<StagedChange>>,
+    pub model_textures: Mutex<crate::v4::TextureIndex>,
 }
 
 impl StudioState {
@@ -92,6 +93,7 @@ impl StudioState {
             session: Mutex::new(None),
             model_index: Mutex::new(None),
             staged: Mutex::new(Vec::new()),
+            model_textures: Mutex::new(crate::v4::TextureIndex::default()),
         }
     }
 }
