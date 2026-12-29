@@ -1003,10 +1003,45 @@ void PackageWatch::fill_package(const PackageInfo& package, PackageRead& read)
         plan = Plan::full;
         break;
     case WatchSignal::Absent:
+#if defined(_WIN32)
         // No notification yet: the first scan still has to read the package. Once a cache
         // exists, do not stat the tree on the script thread while the handle is down.
         if (valid)
             plan = Plan::reuse;
+#else
+        if (!valid || !it->second.complete)
+            break;
+        if (!it->second.state.item && !it->second.state.oversized) {
+            std::vector<std::string_view> entry_segments;
+            std::filesystem::path entry_path;
+            if (split_relative_segments(package.entry, entry_segments) &&
+                plain_contained_file(package.root, entry_segments, entry_path)) {
+                break;
+            }
+        }
+        plan = Plan::reuse;
+        for (const auto& dir : it->second.dirs) {
+            std::error_code ec;
+            const auto path = dir.relative == "." ? package.root
+                                                  : package.root / utf8_path(dir.relative);
+            const auto mtime = std::filesystem::last_write_time(path, ec);
+            if (ec || mtime != dir.mtime) {
+                plan = Plan::full;
+                break;
+            }
+        }
+        if (plan == Plan::full)
+            break;
+        for (const auto& file : it->second.files) {
+            const auto meta = file_meta(package.root / utf8_path(file.relative));
+            if (!meta.ok || meta.file_size != file.file_size) {
+                plan = Plan::full;
+                break;
+            }
+            if (meta.mtime != file.last_write_time || metadata_within_grace(meta.mtime))
+                plan = Plan::reread;
+        }
+#endif
         break;
     }
 
@@ -1095,11 +1130,15 @@ const PackageSnapshot* PackageWatch::poll(double seconds, bool include_unchanged
     if (!read_packages(reads)) {
         pending_states_.clear();
         pending_ = false;
+#if defined(_WIN32)
         until_poll_ = 2.0;
+#endif
         return nullptr;
     }
+#if defined(_WIN32)
     if (!state_ || !state_->watch.armed())
         until_poll_ = 2.0;
+#endif
 
     std::set<std::u8string> cap_rejected;
     for (auto& read : reads) {
