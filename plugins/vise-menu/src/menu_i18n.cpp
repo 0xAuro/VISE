@@ -2356,7 +2356,6 @@ std::string zh_menu_fields(std::string_view key) {
 
 
 std::string translate_zh_cn_dynamic(std::string_view key) {
-    using V = std::string_view;
     if (auto extra=zh_menu_fields(key); !extra.empty()) return extra;
     const auto localized = [](std::string_view part) {
         const auto& catalog = builtin_zh_cn_table();
