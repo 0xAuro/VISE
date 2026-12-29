@@ -8594,6 +8594,15 @@ bool phone_grid_clear_matches(GameUiRuntime& runtime, uint64_t home, uint64_t fi
         return false;
     if (field == phone_grid_field(runtime, home))
         return true;
+    if (runtime.phone_grid_offset_locked.load(std::memory_order_acquire))
+        return false;
+    // The stock reminder list shares the grid wrapper class. A valid primary
+    // grid takes precedence even before the first populated snapshot.
+    if (offset == phone_field_grid_amd) {
+        PhoneGridFieldProbe primary{home + phone_field_grid};
+        if (!invoke_guarded(phone_grid_field_probe, &primary).faulted && primary.valid)
+            return false;
+    }
     PhoneGridFieldProbe probe{field};
     if (invoke_guarded(phone_grid_field_probe, &probe).faulted || !probe.valid ||
         runtime.phone_home.load(std::memory_order_acquire) != home)
@@ -8734,6 +8743,7 @@ void phone_grid_read_checked(void* user)
     if (!home || rt.phone_fill_active.load(std::memory_order_acquire))
         return;
 
+    const auto observed_offset = rt.phone_grid_offset.load(std::memory_order_acquire);
     PhoneGrid grid{};
     auto& out = read.out;
     uint8_t inputs{}, shown{};
@@ -8781,6 +8791,8 @@ void phone_grid_read_checked(void* user)
         rt.phone_home.load(std::memory_order_acquire) != home ||
         rt.phone_fill_active.load(std::memory_order_acquire))
         return;
+    if (grid.count != 0u && rt.phone_grid_offset.load(std::memory_order_acquire) == observed_offset)
+        rt.phone_grid_offset_locked.store(true, std::memory_order_release);
     read.done = true;
 }
 
@@ -9218,8 +9230,9 @@ void phone_event_checked(void* user)
     }
 }
 
-bool read_phone_grid(const GameUiRuntime& runtime, uint64_t home, PhoneGrid& grid) noexcept
+bool read_phone_grid(GameUiRuntime& runtime, uint64_t home, PhoneGrid& grid) noexcept
 {
+    const auto observed_offset = runtime.phone_grid_offset.load(std::memory_order_acquire);
     if (!read_phone_grid_bounds(runtime, home, grid))
         return false;
 
@@ -9279,9 +9292,13 @@ bool read_phone_grid(const GameUiRuntime& runtime, uint64_t home, PhoneGrid& gri
             grid.wrapper = wrapper;
             grid.item = item;
             grid.word = word;
+            if (runtime.phone_grid_offset.load(std::memory_order_acquire) == observed_offset)
+                runtime.phone_grid_offset_locked.store(true, std::memory_order_release);
             return true;
         }
     }
+    if (have_template && runtime.phone_grid_offset.load(std::memory_order_acquire) == observed_offset)
+        runtime.phone_grid_offset_locked.store(true, std::memory_order_release);
     return have_template;
 }
 
@@ -22708,6 +22725,7 @@ void game_ui_set_phone_ready(GameUiRuntime& runtime, bool hooks_installed) noexc
     runtime.phone_home_bound_seen.store(false, std::memory_order_release);
     game_ui_clear_phone_reminders(runtime);
     runtime.phone_grid_offset.store(phone_field_grid, std::memory_order_release);
+    runtime.phone_grid_offset_locked.store(false, std::memory_order_release);
     phone_labels_forget();
     runtime.phone_contacts_obj.store(0u, std::memory_order_release);
     runtime.phone_messenger_obj.store(0u, std::memory_order_release);
@@ -27666,6 +27684,7 @@ bool init_game_ui(
     runtime.phone_home_bound_seen.store(false, std::memory_order_release);
     game_ui_clear_phone_reminders(runtime);
     runtime.phone_grid_offset.store(phone_field_grid, std::memory_order_release);
+    runtime.phone_grid_offset_locked.store(false, std::memory_order_release);
     phone_labels_forget();
     runtime.phone_contacts_obj.store(0u, std::memory_order_release);
     runtime.phone_messenger_obj.store(0u, std::memory_order_release);
