@@ -918,9 +918,15 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
         }
         return true;
     };
+    const bool owner_has_top_level = std::any_of(
+        pause_slots_.begin(), pause_slots_.end(),
+        [&owner](const PauseSlot& slot) noexcept {
+            return slot.owner == &owner && slot.top_level;
+        });
+    const bool legacy_top_level = !owner_has_top_level && is_legacy_top_level_plugin(owner);
     const bool bundled = pause_backend_.plugins_ready &&
                          (desc.flags & VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL) == 0u &&
-                         !is_legacy_top_level_plugin(owner);
+                         !legacy_top_level;
     uint32_t row_id = 0u;
     bool direct = false;
     if (bundled) {
@@ -970,6 +976,7 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
     available->icon_kind = icon_kind;
     available->icon_index = icon_index;
     available->direct = direct;
+    available->top_level = !bundled;
     available->page_active = false;
     std::memcpy(available->label.data(), label.data(), label.size());
     available->label_len = label.size();
