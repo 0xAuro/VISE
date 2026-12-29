@@ -14,10 +14,12 @@ export function mount(ctx, options = {}) {
     world = el("div", "graph-world"),
     edges = document.createElementNS("http://www.w3.org/2000/svg", "svg"),
     cards = el("div", "graph-cards"),
+    edgeLabels = document.createElementNS("http://www.w3.org/2000/svg", "svg"),
     drawer = el("section", "clip-drawer pane-scroll"),
     status = el("div", "anim-status");
   edges.classList.add("graph-edges");
-  world.append(edges, cards);
+  edgeLabels.classList.add("graph-edges", "graph-labels");
+  world.append(edges, cards, edgeLabels);
   stage.append(world);
   head.append(
     el("div", "eyebrow", "ANIMATION TOOLKIT"),
@@ -198,24 +200,64 @@ export function mount(ctx, options = {}) {
         ...graph.states.map((s) => s.y),
         ...(wildcard ? [0] : []),
       ),
-      maxX = Math.max(...graph.states.map((s) => s.x + 190)),
-      maxY = Math.max(...graph.states.map((s) => s.y + 96));
+      maxX = Math.max(...graph.states.map((s) => s.x + 206)),
+      maxY = Math.max(...graph.states.map((s) => s.y + 116));
+    const gw = Math.max(220, maxX - minX),
+      gh = Math.max(120, maxY - minY),
+      sw = Math.max(320, stage.clientWidth || 800),
+      sh = Math.max(220, stage.clientHeight || 500);
     zoom = Math.max(
       0.2,
-      Math.min(
-        1,
-        (stage.clientWidth - 60) / (maxX - minX),
-        (stage.clientHeight - 60) / (maxY - minY),
-      ),
+      Math.min(1, (sw - 80) / gw, (sh - 80) / gh),
     );
-    pan = [30 - minX * zoom, 30 - minY * zoom];
+    pan = [
+      (sw - gw * zoom) * 0.5 - minX * zoom,
+      (sh - gh * zoom) * 0.5 - minY * zoom,
+    ];
     transform();
   }
   function transform() {
     world.style.transform = `translate(${pan[0]}px,${pan[1]}px) scale(${zoom})`;
   }
+  function edgeSummary(t) {
+    const parts = [];
+    if (t.event) parts.push(t.event);
+    for (const g of t.guards || []) {
+      const val = typeof g.value === "boolean" ? (g.value ? "true" : "false") : g.value;
+      parts.push(`${g.signal} ${g.op} ${val}`);
+    }
+    if (t.exitTime != null) parts.push(`exit ${t.exitTime}`);
+    if (t.blendTime > 0) parts.push(`${t.blendTime}s`);
+    const text = parts.join(" · ");
+    return text.length > 28 ? text.slice(0, 26) + "…" : text;
+  }
+  function ensureMarkers() {
+    const defs = document.createElementNS(edges.namespaceURI, "defs");
+    for (const [id, fill] of [
+      ["edge-arrow", "var(--fg-3)"],
+      ["edge-arrow-selected", "var(--accent)"],
+    ]) {
+      const m = document.createElementNS(edges.namespaceURI, "marker");
+      m.setAttribute("id", id);
+      m.setAttribute("viewBox", "0 0 10 10");
+      m.setAttribute("refX", "9");
+      m.setAttribute("refY", "5");
+      m.setAttribute("markerWidth", "6");
+      m.setAttribute("markerHeight", "6");
+      m.setAttribute("orient", "auto-start-reverse");
+      const p = document.createElementNS(edges.namespaceURI, "path");
+      p.setAttribute("d", "M 0 1 L 10 5 L 0 9 z");
+      p.setAttribute("fill", fill);
+      m.append(p);
+      defs.append(m);
+    }
+    edges.append(defs);
+  }
   function wires() {
     edges.replaceChildren();
+    edgeLabels.replaceChildren();
+    ensureMarkers();
+    const pairCount = new Map();
     for (const t of graph.transitions) {
       const a =
           t.from === "*"
@@ -223,22 +265,37 @@ export function mount(ctx, options = {}) {
             : graph.states.find((s) => s.id === t.from),
         b = graph.states.find((s) => s.id === t.to);
       if (!a || !b) continue;
-      const path = document.createElementNS(edges.namespaceURI, "path"),
-        x = a.x + 190,
-        y = a.y + 48,
+      const key = `${t.from}->${t.to}`;
+      const dupIdx = pairCount.get(key) || 0;
+      pairCount.set(key, dupIdx + 1);
+      const isSelected = selection?.kind === "transition" && selection.id === t.id;
+      const path = document.createElementNS(edges.namespaceURI, "path");
+      const x = a.x + 204,
+        y = a.y + 48 + dupIdx * 10,
         tx = b.x,
-        ty = b.y + 48;
+        ty = b.y + 48 + dupIdx * 10;
+      let d, midX, midY;
+      if (tx >= x - 24) {
+        const dx = Math.max(55, Math.min(130, Math.abs(tx - x) * 0.45));
+        d = `M ${x} ${y} C ${x + dx} ${y},${tx - dx} ${ty},${tx} ${ty}`;
+        midX = (x + tx) * 0.5;
+        midY = (y + ty) * 0.5 - 12;
+      } else {
+        // Cycle / back-edge: arc smoothly below the nodes instead of cutting across cards.
+        const loopY = Math.max(a.y, b.y) + 138 + dupIdx * 24;
+        d = `M ${x} ${y} C ${x + 56} ${loopY},${tx - 56} ${loopY},${tx} ${ty}`;
+        midX = (x + tx) * 0.5;
+        midY = loopY - 8;
+      }
+      path.setAttribute("d", d);
       path.setAttribute(
-        "d",
-        `M ${x} ${y} C ${x + 90} ${y},${tx - 90} ${ty},${tx} ${ty}`,
+        "marker-end",
+        `url(#${isSelected ? "edge-arrow-selected" : "edge-arrow"})`,
       );
       path.setAttribute("tabindex", "0");
       path.setAttribute("role", "button");
       path.setAttribute("aria-label", `${a.label} to ${b.label}`);
-      path.classList.toggle(
-        "selected",
-        selection?.kind === "transition" && selection.id === t.id,
-      );
+      path.classList.toggle("selected", isSelected);
       path.onclick = () => {
         selection = { kind: "transition", id: t.id };
         draw();
@@ -248,6 +305,35 @@ export function mount(ctx, options = {}) {
         if (e.key === "Enter") path.onclick();
       };
       edges.append(path);
+      const summary = edgeSummary(t);
+      if (summary) {
+        const label = document.createElementNS(edges.namespaceURI, "text");
+        label.setAttribute("x", String(Math.round(midX)));
+        label.setAttribute("y", String(Math.round(midY)));
+        label.setAttribute("text-anchor", "middle");
+        label.classList.add("edge-label");
+        if (isSelected) label.classList.add("selected");
+        label.textContent = summary;
+        label.onclick = path.onclick;
+        edgeLabels.append(label);
+      }
+    }
+  }
+  function cardEyebrow(s) {
+    if (graph.defaultState === s.id || s.nodeKind === "entry") return "ENTRY STATE";
+    switch (s.nodeKind) {
+      case "statemachine":
+        return "STATE MACHINE";
+      case "submachine":
+        return "SUB-MACHINE";
+      case "motiontree":
+        return "MOTION TREE";
+      case "leaf":
+        return "MOTION LEAF";
+      case "record":
+        return "TREE BINDING";
+      default:
+        return "CLIP STATE";
     }
   }
   function draw() {
@@ -259,6 +345,7 @@ export function mount(ctx, options = {}) {
     for (const s of graph.states) {
       const card = el("article", "graph-card");
       card.dataset.state = s.id;
+      if (s.nodeKind) card.dataset.kind = s.nodeKind;
       card.style.left = s.x + "px";
       card.style.top = s.y + "px";
       card.classList.toggle(
@@ -268,6 +355,7 @@ export function mount(ctx, options = {}) {
       card.classList.toggle("active", sim && active === s.id);
       card.tabIndex = 0;
       card.setAttribute("aria-label", "State " + s.label);
+      card.title = [s.label, s.leafInfo, s.rawHash].filter(Boolean).join(" · ");
       const input = button("", () => {}),
         output = button("", () => {});
       input.className = "node-port in-port";
@@ -301,13 +389,9 @@ export function mount(ctx, options = {}) {
       };
       card.append(
         input,
-        el(
-          "small",
-          "eyebrow",
-          graph.defaultState === s.id ? "ENTRY STATE" : "CLIP STATE",
-        ),
+        el("small", "eyebrow", cardEyebrow(s)),
         el("strong", "", s.label),
-        el("small", "muted", s.clip || "Choose a clip"),
+        el("small", "muted", s.leafInfo || s.clip || "Choose a clip"),
         output,
       );
       card.onpointerdown = (e) => {
@@ -335,7 +419,7 @@ export function mount(ctx, options = {}) {
       edges.querySelector(".pending-wire")?.remove();
       if (source) {
         const path = document.createElementNS(edges.namespaceURI, "path"),
-          x = source.x + 190,
+          x = source.x + 204,
           y = source.y + 48,
           tx = (e.clientX - rect.left - pan[0]) / zoom,
           ty = (e.clientY - rect.top - pan[1]) / zoom;
@@ -482,6 +566,15 @@ export function mount(ctx, options = {}) {
     }
     if (selection.kind === "state") {
       inspector.append(el("h2", "", "State properties"));
+      if (obj.rawHash || obj.leafInfo || obj.nodeKind) {
+        const meta = el("div", "mrf-meta-box");
+        meta.append(
+          el("span", "pill", cardEyebrow(obj)),
+          ...(obj.rawHash ? [el("span", "pill mono", obj.rawHash)] : []),
+          ...(obj.leafInfo ? [el("span", "pill", obj.leafInfo)] : []),
+        );
+        inspector.append(meta);
+      }
       for (const [key, label, type] of [
         ["label", "Name", "text"],
         ["dict", "Dictionary", "text"],
@@ -819,14 +912,15 @@ export function mount(ctx, options = {}) {
         `${page.total} assets · ${page.zcdCount} clips · ${page.mrfCount} graphs`,
       ),
     );
-    for (const a of page.items)
-      left.append(
-        button(
-          a.name,
-          safe(() => openAsset(a)),
-          "model-row",
-        ),
-      );
+    for (const a of page.items) {
+      const row = button("", safe(() => openAsset(a)), "model-row anim-asset-row");
+      const ext = (a.ext || a.name.split(".").pop() || "").toLowerCase();
+      row.title = `${a.name} · ${a.archiveLabel}`;
+      row.dataset.ext = ext.toUpperCase();
+      row.classList.toggle("is-mrf", ext === "mrf");
+      row.append(el("span", "anim-asset-name", a.name));
+      left.append(row);
+    }
     const prev = button("Prev", () => {
         offset = Math.max(0, offset - 80);
         ctx.run(renderLibrary);

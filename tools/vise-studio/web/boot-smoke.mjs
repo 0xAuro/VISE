@@ -250,9 +250,9 @@ try {
     await show("vehicles");
     check(
       await evaluate(
-        `document.querySelectorAll('#destinations button').length===7`,
+        `document.querySelectorAll('#destinations button').length===6`,
       ),
-      "Seven clean destinations",
+      "Six clean destinations",
     );
     check(
       await evaluate(
@@ -1170,9 +1170,9 @@ try {
   await evaluate('document.querySelector("#commands").click()');
   check(
     await evaluate(
-      '!document.querySelector("#palette").hidden && document.querySelectorAll(".palette-command").length===7',
+      '!document.querySelector("#palette").hidden && document.querySelectorAll(".palette-command").length===6',
     ),
-    "Command palette exposes seven destinations",
+    "Command palette exposes six destinations",
   );
   await evaluate(
     'document.querySelector("#palette-close").click();document.querySelector("#console-toggle").click()',

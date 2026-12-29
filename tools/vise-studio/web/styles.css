@@ -2395,26 +2395,101 @@ kbd {
 .graph-edges path {
   fill: none;
   stroke: var(--fg-3);
-  stroke-width: 3px;
+  stroke-width: 2.5px;
   pointer-events: stroke;
   cursor: pointer;
 }
 .graph-edges path.selected {
   stroke: var(--accent);
-  stroke-width: 5px;
+  stroke-width: 4px;
+}
+.graph-edges .edge-label {
+  fill: var(--fg-2);
+  font: 10px var(--font-mono);
+  paint-order: stroke;
+  stroke: var(--bg);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.graph-edges .edge-label.selected {
+  fill: var(--accent);
+  font-weight: 600;
 }
 .graph-card {
   position: absolute;
-  width: 190px;
+  width: 204px;
   height: 96px;
   box-sizing: border-box;
-  padding: 16px 18px;
+  padding: 15px 17px;
   border: 1px solid var(--line);
   border-radius: 9px;
   background: var(--bg-chrome);
   box-shadow: 0 6px 18px #0003;
   cursor: grab;
   user-select: none;
+}
+.graph-card[data-kind="statemachine"],
+.graph-card[data-kind="submachine"] {
+  border-color: rgba(88, 229, 238, 0.55);
+}
+.graph-card[data-kind="statemachine"] > .eyebrow,
+.graph-card[data-kind="submachine"] > .eyebrow {
+  color: #58e5ee;
+}
+.graph-card[data-kind="motiontree"] {
+  border-color: rgba(108, 182, 255, 0.55);
+}
+.graph-card[data-kind="motiontree"] > .eyebrow {
+  color: var(--info);
+}
+.graph-card[data-kind="leaf"] {
+  border-color: rgba(107, 196, 109, 0.5);
+}
+.graph-card[data-kind="leaf"] > .eyebrow {
+  color: var(--ok);
+}
+.graph-card[data-kind="record"] {
+  border-style: dashed;
+  border-color: var(--line-strong);
+}
+.anim-asset-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  padding: 6px 8px;
+}
+.anim-asset-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.anim-asset-row::after {
+  content: attr(data-ext);
+  flex-shrink: 0;
+  font: 9px var(--font-mono);
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+  color: var(--fg-3);
+}
+.anim-asset-row.is-mrf::after {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+.mrf-meta-box {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 12px;
 }
 .graph-card > strong,
 .graph-card > small {
