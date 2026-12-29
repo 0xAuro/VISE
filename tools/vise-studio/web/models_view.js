@@ -12,6 +12,23 @@ export function mount(ctx, options = {}) {
     search = el("input"),
     pills = el("div", "filter-pills"),
     pager = el("div", "catalog-pager");
+  const namedToggle = el("select");
+  namedToggle.setAttribute("aria-label", "Catalog source");
+  for (const [v, t] of [
+    ["named", "Named Catalog"],
+    ["raw", "All Raw Files"],
+  ]) {
+    const o = el("option", "", t);
+    o.value = v;
+    namedToggle.append(o);
+  }
+  namedToggle.hidden = true;
+  head.append(namedToggle);
+  namedToggle.onchange = () => {
+    offset = 0;
+    selected = null;
+    life.ready = load();
+  };
   let child,
     seq = 0,
     loadSeq = 0,
@@ -27,12 +44,25 @@ export function mount(ctx, options = {}) {
     el("h2", "", "Model catalog"),
     search,
     pills,
-    (() => { const label = el("label", "lod-filter"), input = el("input"); input.type = "checkbox"; input.checked = true; input.setAttribute("aria-label", "Hide LODs"); input.onchange = () => { offset = 0; life.ready = load(); }; label.append(input, document.createTextNode("Hide LODs")); return label; })(),
+    (() => {
+      const label = el("label", "lod-filter"),
+        input = el("input");
+      input.type = "checkbox";
+      input.checked = true;
+      input.setAttribute("aria-label", "Hide LODs");
+      input.onchange = () => {
+        offset = 0;
+        life.ready = load();
+      };
+      label.append(input, document.createTextNode("Hide LODs"));
+      return label;
+    })(),
     button("Open Local .glb/.obj", () => ctx.run(ctx.pickModel)),
   );
   for (const c of ["All", "Vehicles", "Peds", "Props", "Weapons", "World"]) {
     const b = button(c, () => {
       category = c.toLowerCase();
+      namedToggle.hidden = !["weapons", "peds"].includes(category);
       offset = 0;
       pills
         .querySelectorAll("button")
@@ -40,6 +70,7 @@ export function mount(ctx, options = {}) {
       life.ready = load();
     });
     b.dataset.category = c.toLowerCase();
+    namedToggle.hidden = !["weapons", "peds"].includes(category);
     b.classList.toggle("active", c === "All");
     pills.append(b);
   }
@@ -75,6 +106,7 @@ export function mount(ctx, options = {}) {
     ctx.toast("Staged: " + selected.name);
   }
   async function select(m) {
+    m = { ...m, name: m.name || m.entryName };
     const id = ++loadSeq;
     selected = m;
     child?.dispose();
@@ -88,8 +120,17 @@ export function mount(ctx, options = {}) {
           n.dataset.key === JSON.stringify([m.archiveChain, m.entryIndex]),
         ),
       );
-    const asset = { ...m, path: m.path || m.name };
-    const detailPromise = m.external ? Promise.resolve({}) : ctx.invoke("studio_inspect_rpf_model", {archiveChain:m.archiveChain, entryIndex:m.entryIndex});
+    const asset = {
+      ...m,
+      name: m.displayName || m.name,
+      path: m.path || m.name,
+    };
+    const detailPromise = m.external
+      ? Promise.resolve({})
+      : ctx.invoke("studio_inspect_rpf_model", {
+          archiveChain: m.archiveChain,
+          entryIndex: m.entryIndex,
+        });
     child = renderer({
       ...ctx,
       stage: viewport,
@@ -98,7 +139,12 @@ export function mount(ctx, options = {}) {
       exportModel,
       replaceModel,
       loadDetail: () => detailPromise,
-      loadTexture: key => ctx.invoke("studio_load_model_texture_vimg1", { archiveChain:m.archiveChain, entryIndex:m.entryIndex, textureKey:key }),
+      loadTexture: (key) =>
+        ctx.invoke("studio_load_model_texture_vimg1", {
+          archiveChain: m.archiveChain,
+          entryIndex: m.entryIndex,
+          textureKey: key,
+        }),
       loadMesh: () =>
         ctx.invoke(
           m.external ? "load_mesh_vmesh1" : "studio_load_rpf_model_vmesh1",
@@ -142,46 +188,103 @@ export function mount(ctx, options = {}) {
       }
       await meshReady;
       if (!life.alive || id !== loadSeq || m.external) return;
-      const d = await detailPromise, rendererLife = child;
-      const section = el("section", "parts-materials"); section.append(el("h3", "", "Parts & Materials"));
+      const d = await detailPromise,
+        rendererLife = child;
+      const section = el("section", "parts-materials");
+      section.append(el("h3", "", "Parts & Materials"));
       for (const part of d.submeshes || []) {
-        const row = el("div", "material-part"), eye = button("Visible", () => {
-          const visible = eye.getAttribute("aria-pressed") !== "true";
-          eye.setAttribute("aria-pressed", String(visible)); eye.textContent = visible ? "Visible" : "Hidden";
-          rendererLife.setPartVisible(part.index, visible);
-        });
-        eye.setAttribute("aria-label", `Show ${part.name}`); eye.setAttribute("aria-pressed", "true");
-        row.append(el("strong", "", part.name), eye, el("small", "", `${part.shader || "Material"} | ${Number(part.triangleCount).toLocaleString()} tris`));
+        const row = el("div", "material-part"),
+          eye = button("Visible", () => {
+            const visible = eye.getAttribute("aria-pressed") !== "true";
+            eye.setAttribute("aria-pressed", String(visible));
+            eye.textContent = visible ? "Visible" : "Hidden";
+            rendererLife.setPartVisible(part.index, visible);
+          });
+        eye.setAttribute("aria-label", `Show ${part.name}`);
+        eye.setAttribute("aria-pressed", "true");
+        row.append(
+          el("strong", "", part.name),
+          eye,
+          el(
+            "small",
+            "",
+            `${part.shader || "Material"} | ${Number(part.triangleCount).toLocaleString()} tris`,
+          ),
+        );
         if (part.textureName || part.textureHash) {
-          row.append(el("small", "muted", part.textureName || part.textureHash));
+          row.append(
+            el("small", "muted", part.textureName || part.textureHash),
+          );
           const status = el("small", "replacement-status");
-          const pool = el("input"), key = el("input");
-          pool.placeholder = "Target .ttpf pool path"; pool.setAttribute("aria-label", `Texture pool for ${part.name}`);
+          const pool = el("input"),
+            key = el("input");
+          pool.placeholder = "Target .ttpf pool path";
+          pool.setAttribute("aria-label", `Texture pool for ${part.name}`);
           pool.value = part.poolPath || d.poolPath || "";
-          key.placeholder = "0x + 16-digit texture key"; key.setAttribute("aria-label", `Texture key for ${part.name}`); key.value = part.textureHash || "";
-          const targets = el("div", "texture-target"); targets.hidden = true; targets.append(pool,key);
+          key.placeholder = "0x + 16-digit texture key";
+          key.setAttribute("aria-label", `Texture key for ${part.name}`);
+          key.value = part.textureHash || "";
+          const targets = el("div", "texture-target");
+          targets.hidden = true;
+          targets.append(pool, key);
           let pngPath;
-          const stage = button("Stage Texture", () => ctx.run(async () => {
-            if (!pool.value.trim() || !/^(?:0x)?[a-f0-9]{16}$/i.test(key.value.trim())) { status.textContent = "Enter a pool path and 16-digit key to stage."; return; }
-            await ctx.invoke("studio_stage_texture_replace", {pngPath, format:"BC7", poolPath:pool.value.trim(), keyHex:key.value.trim()});
-            if (!life.alive || id !== loadSeq) return;
-            await ctx.refreshStaged(); status.textContent = "Live preview | replacement staged";
-          })); targets.append(stage);
-          row.append(button("Replace Texture", () => ctx.run(async () => {
-            const path = await ctx.invoke("pick_file", {title:"Replace diffuse texture", extensions:["png"]});
-            if (!path || !life.alive || id !== loadSeq) return;
-            const image = decodeImage(await ctx.invoke("load_image_vimg1", {path, maxDim:4096}));
-            if (!life.alive || id !== loadSeq) return;
-            rendererLife.replaceTexture(part.index, image); pngPath = path;
-            status.textContent = "Live preview applied. Enter the target pool and key to stage.";
-            targets.hidden = false;
-            if (pool.value.trim() && /^(?:0x)?[a-f0-9]{16}$/i.test(key.value.trim())) stage.click();
-          })), status, targets);
+          const stage = button("Stage Texture", () =>
+            ctx.run(async () => {
+              if (
+                !pool.value.trim() ||
+                !/^(?:0x)?[a-f0-9]{16}$/i.test(key.value.trim())
+              ) {
+                status.textContent =
+                  "Enter a pool path and 16-digit key to stage.";
+                return;
+              }
+              await ctx.invoke("studio_stage_texture_replace", {
+                pngPath,
+                format: "BC7",
+                poolPath: pool.value.trim(),
+                keyHex: key.value.trim(),
+              });
+              if (!life.alive || id !== loadSeq) return;
+              await ctx.refreshStaged();
+              status.textContent = "Live preview | replacement staged";
+            }),
+          );
+          targets.append(stage);
+          row.append(
+            button("Replace Texture", () =>
+              ctx.run(async () => {
+                const path = await ctx.invoke("pick_file", {
+                  title: "Replace diffuse texture",
+                  extensions: ["png"],
+                });
+                if (!path || !life.alive || id !== loadSeq) return;
+                const image = decodeImage(
+                  await ctx.invoke("load_image_vimg1", { path, maxDim: 4096 }),
+                );
+                if (!life.alive || id !== loadSeq) return;
+                rendererLife.replaceTexture(part.index, image);
+                pngPath = path;
+                status.textContent =
+                  "Live preview applied. Enter the target pool and key to stage.";
+                targets.hidden = false;
+                if (
+                  pool.value.trim() &&
+                  /^(?:0x)?[a-f0-9]{16}$/i.test(key.value.trim())
+                )
+                  stage.click();
+              }),
+            ),
+            status,
+            targets,
+          );
         }
         section.append(row);
       }
       const inspector = document.querySelector("#inspector");
-      inspector.insertBefore(section, inspector.querySelector(".inspector-facts"));
+      inspector.insertBefore(
+        section,
+        inspector.querySelector(".inspector-facts"),
+      );
     } catch (e) {
       if (life.alive && id === loadSeq) ctx.toast(String(e.message || e));
     }
@@ -189,25 +292,42 @@ export function mount(ctx, options = {}) {
   async function load() {
     const id = ++seq;
     try {
-      const page = await ctx.invoke("studio_index_models", {
-        category,
-        query: search.value || null,
-        offset,
-        limit: 80,
-        hideLodVariants: head.querySelector("[aria-label=\"Hide LODs\"]").checked,
-      });
+      const named =
+        ["weapons", "peds"].includes(category) && namedToggle.value === "named";
+      const page = await ctx.invoke(
+        named ? "studio_list_named_entities" : "studio_index_models",
+        {
+          category,
+          query: search.value || null,
+          offset,
+          limit: 80,
+          ...(named
+            ? {}
+            : {
+                hideLodVariants: head.querySelector('[aria-label="Hide LODs"]')
+                  .checked,
+              }),
+        },
+      );
       if (!life.alive || id !== seq) return;
       for (const pill of pills.querySelectorAll("button")) {
-        const c = pill.dataset.category, count = page.categoryCounts?.[c];
-        pill.textContent = c[0].toUpperCase() + c.slice(1) + (count == null ? "" : " " + count.toLocaleString("en-US"));
+        const c = pill.dataset.category,
+          count = page.categoryCounts?.[c];
+        pill.textContent =
+          c[0].toUpperCase() +
+          c.slice(1) +
+          (count == null ? "" : " " + count.toLocaleString("en-US"));
       }
       total = page.total;
-      ctx.state.modelCount = total;
+      if (category === "all") ctx.state.modelCount = total;
       ctx.updateCounts();
       list.replaceChildren();
-      for (const m of page.items.filter((m) =>
-        /^(zdr|zdd|zft)$/i.test(m.ext || m.name.split(".").pop()),
+      for (const raw of page.items.filter((m) =>
+        /^(zdr|zdd|zft)$/i.test(
+          m.ext || (m.name || m.entryName).split(".").pop(),
+        ),
       )) {
+        const m = { ...raw, name: raw.name || raw.entryName };
         const row = button(
           "",
           () => {
@@ -215,10 +335,17 @@ export function mount(ctx, options = {}) {
           },
           "model-row",
         );
+        row.disabled = m.foundInGame === false;
         row.dataset.key = JSON.stringify([m.archiveChain, m.entryIndex]);
         row.append(
-          el("strong", "", m.name),
-          el("small", "", m.archiveLabel || m.category),
+          el("strong", "", m.displayName || m.name),
+          el(
+            "small",
+            "",
+            m.displayName
+              ? `${m.model} ? ${m.classLabel}`
+              : m.archiveLabel || m.category,
+          ),
         );
         list.append(row);
       }

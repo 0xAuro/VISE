@@ -2,6 +2,8 @@
 import { invoke, preview } from "./ipc.js";
 import { el, button, icon } from "./ui.js";
 import { mount as home } from "./home_view.js";
+import { mount as vehicles } from "./vehicles_view.js";
+import { mount as animations } from "./anim_view.js";
 import { mount as models } from "./models_view.js";
 import { mount as textures } from "./textures_view.js";
 import { mount as archives } from "./archives_view.js";
@@ -25,7 +27,9 @@ let current,
   toastTimer;
 const destinations = [
   ["home", "Home", "folder"],
-  ["models", "3D Models", "model"],
+  ["vehicles", "Vehicles", "model"],
+  ["models", "Models", "model"],
+  ["animations", "Animations", "meta"],
   ["textures", "Textures", "texture"],
   ["archives", "Archives", "archive"],
   ["staged", "Staged Mod", "meta"],
@@ -176,10 +180,10 @@ async function show(view = "home", options = {}) {
     preview,
     updateCounts: () => nav(),
   };
-  const life = ({ home, models, textures, archives, staged }[view] || home)(
-    ctx,
-    options,
-  );
+  const life = (
+    { home, vehicles, models, animations, textures, archives, staged }[view] ||
+    home
+  )(ctx, options);
   current = life;
   window.__VISE_STUDIO__.current = life;
   await life.ready;

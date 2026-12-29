@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { el, button, scope, viewRoot, bytes, basename } from "./ui.js";
 import { mountPlacements } from "./placements_view.js";
+import { guide, mountConfig } from "./config_view.js";
 import { decodeImage } from "./binary.js";
 export function mount(ctx, options = {}) {
   const root = viewRoot("archives"),
@@ -11,9 +12,11 @@ export function mount(ctx, options = {}) {
     pills = el("div", "filter-pills"),
     body = el("div", "archive-content pane-scroll");
   let chain = options.archiveChain || [],
-    kind = "all",
+    kind = options.filterKind || "all",
     seq = 0,
-    timer, placementLife;
+    timer,
+    placementLife,
+    configLife;
   search.placeholder = "Search this archive";
   search.setAttribute("aria-label", "Search archives");
   bar.append(crumbs, search, pills);
@@ -80,6 +83,12 @@ export function mount(ctx, options = {}) {
       await ctx.show("models", { model: { ...e, archiveChain: [...chain] } });
       return;
     }
+    if (["zcd", "mrf"].includes(e.ext)) {
+      await ctx.show("animations", {
+        asset: { ...e, archiveChain: [...chain] },
+      });
+      return;
+    }
     if (e.ext === "ztd") {
       await dictionary(e);
       return;
@@ -88,13 +97,24 @@ export function mount(ctx, options = {}) {
   }
   async function documentView(e) {
     placementLife?.dispose();
+    configLife?.dispose();
     const id = ++seq;
     ctx.inspect(null);
     body.replaceChildren(el("div", "empty", "Reading document..."));
     try {
       const isZmap = e.ext.toLowerCase() === "zmap";
-      const placementsPromise = isZmap ? ctx.invoke("studio_parse_zmap_entities", args(e)).then(data => ({data}), error => ({error})) : null;
-      const d = await ctx.invoke("studio_read_rpf_xml", args(e));
+      const placementsPromise = isZmap
+        ? ctx.invoke("studio_parse_zmap_entities", args(e)).then(
+            (data) => ({ data }),
+            (error) => ({ error }),
+          )
+        : null;
+      const [d, explained] = await Promise.all([
+        ctx.invoke("studio_read_rpf_xml", args(e)),
+        ctx
+          .invoke("studio_inspect_config_doc", { ...args(e), itemQuery: null })
+          .catch((error) => ({ error: String(error.message || error) })),
+      ]);
       if (!life.alive || id !== seq) return;
       breadcrumbs(d.name);
       body.replaceChildren();
@@ -117,12 +137,27 @@ export function mount(ctx, options = {}) {
         "",
       );
       hex.hidden = true;
-      const placements = el("div", "placements-host"); placements.hidden = true;
-      const selectTab = tab => {
-        editor.hidden = tab !== "xml"; hex.hidden = tab !== "hex"; placements.hidden = tab !== "placements";
-        toolbar.querySelectorAll("[data-tab]").forEach(b => b.setAttribute("aria-selected", String(b.dataset.tab === tab)));
+      const visual = el("div", "config-visual pane-scroll");
+      visual.hidden = true;
+      const placements = el("div", "placements-host");
+      placements.hidden = true;
+      const selectTab = (tab) => {
+        visual.hidden = tab !== "visual";
+        editor.hidden = tab !== "xml";
+        hex.hidden = tab !== "hex";
+        placements.hidden = tab !== "placements";
+        toolbar
+          .querySelectorAll("[data-tab]")
+          .forEach((b) =>
+            b.setAttribute("aria-selected", String(b.dataset.tab === tab)),
+          );
       };
-      const tabButton = (label, tab) => { const b = button(label, () => selectTab(tab)); b.dataset.tab = tab; b.setAttribute("role", "tab"); return b; };
+      const tabButton = (label, tab) => {
+        const b = button(label, () => selectTab(tab));
+        b.dataset.tab = tab;
+        b.setAttribute("role", "tab");
+        return b;
+      };
       const stage = button(
         "Stage XML Edit",
         () =>
@@ -151,20 +186,38 @@ export function mount(ctx, options = {}) {
         button("Back to archive", () => {
           life.ready = load();
         }),
+        tabButton("Visual Editor", "visual"),
         tabButton("XML / Meta", "xml"),
         tabButton("Hex", "hex"),
         stage,
         button("Extract File", () => ctx.run(() => extract(e))),
       );
-      if (isZmap) toolbar.insertBefore(tabButton("Placements", "placements"), stage);
-      body.append(toolbar, editor, hex, placements, feedback);
-      selectTab(isZmap ? "placements" : "xml");
+      if (isZmap)
+        toolbar.insertBefore(tabButton("Placements", "placements"), stage);
+      if (!explained.error) body.append(guide(explained));
+      else
+        visual.append(
+          el("p", "muted", "Visual inspection unavailable: " + explained.error),
+        );
+      body.append(toolbar, visual, editor, hex, placements, feedback);
+      if (!explained.error)
+        configLife = mountConfig(ctx, visual, explained, args(e), (xml) => {
+          editor.value = xml;
+          stage.disabled = true;
+        });
+      selectTab(
+        options.tab ||
+          (isZmap ? "placements" : explained.items?.length ? "visual" : "xml"),
+      );
       if (placementsPromise) {
         placements.textContent = "Loading placements...";
         const result = await placementsPromise;
         if (!life.alive || id !== seq) return;
         placements.replaceChildren();
-        if (result.error) placements.textContent = "Placements unavailable: " + String(result.error.message || result.error);
+        if (result.error)
+          placements.textContent =
+            "Placements unavailable: " +
+            String(result.error.message || result.error);
         else placementLife = mountPlacements(ctx, placements, result.data);
       }
       body.classList.add("document-open");
@@ -189,6 +242,7 @@ export function mount(ctx, options = {}) {
   }
   async function dictionary(e) {
     placementLife?.dispose();
+    configLife?.dispose();
     const id = ++seq;
     body.replaceChildren(el("div", "empty", "Reading texture dictionary..."));
     try {
@@ -262,6 +316,7 @@ export function mount(ctx, options = {}) {
   }
   async function load() {
     placementLife?.dispose();
+    configLife?.dispose();
     const id = ++seq;
     ctx.inspect(null);
     body.classList.remove("document-open");
@@ -334,7 +389,34 @@ export function mount(ctx, options = {}) {
         tbody.append(row);
       }
       table.append(thead, tbody);
-      body.replaceChildren(table);
+      body.replaceChildren();
+      if (!chain.length) {
+        const configs = await ctx.invoke("studio_list_game_configs", {
+          query: search.value || null,
+        });
+        if (!life.alive || id !== seq) return;
+        const quick = el("section", "game-configs");
+        const quickGrid = el("div", "config-quick-grid pane-scroll");
+        quick.append(
+          el("div", "eyebrow", "GAME CONFIGS"),
+          el("h2", "", "Change how the world works"),
+          quickGrid,
+        );
+        for (const c of configs) {
+          const b = button(
+            "",
+            () => {
+              chain = [...c.archiveChain];
+              life.ready = documentView({ ...c, ext: c.name.split(".").pop() });
+            },
+            "config-quick",
+          );
+          b.append(el("strong", "", c.name), el("small", "muted", c.summary));
+          quickGrid.append(b);
+        }
+        body.append(quick, el("h2", "", "Raw RPF9 Archives"));
+      }
+      body.append(table);
       if (!visible.length)
         body.append(el("div", "empty", "No matching archive entries."));
     } catch (err) {
@@ -354,8 +436,9 @@ export function mount(ctx, options = {}) {
   life.add(() => {
     ++seq;
     placementLife?.dispose();
+    configLife?.dispose();
     clearTimeout(timer);
   });
-  life.ready = load();
+  life.ready = options.entry ? documentView(options.entry) : load();
   return life;
 }

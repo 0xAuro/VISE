@@ -1,3 +1,4 @@
+import { v5Fixture, partFixture } from "./preview_v5.js";
 // SPDX-License-Identifier: MIT. Browser-only synthetic fixtures; no game assets or file writes.
 const root = "F:\\gta6\\Preview";
 let enabled = new URLSearchParams(location.search).get("demo") === "1";
@@ -13,8 +14,8 @@ const formats = [
 const texture = (i) => ({
   index: i,
   keyHex: "0x" + (0x7186c9c800000000n + BigInt(i) * 7919n).toString(16),
-  width: 512 >> i % 3,
-  height: 256 >> i % 3,
+  width: 512 >> (i % 3),
+  height: 256 >> (i % 3),
   mipCount: 9 - (i % 3),
   formatName: formats[i % formats.length],
   dxgiFormat: 98,
@@ -95,32 +96,145 @@ export function fixtureMesh() {
 }
 
 export const carParts = [
-  {index:0,name:"body",shader:"vehicle_paint1",textureName:"comet_checker",textureHash:"0x1234abcd5678ef01",hasResolvedTexture:true,vertexCount:24,triangleCount:12},
-  {index:1,name:"glass",shader:"vehicle_glass",textureName:"comet_stripe",textureHash:"0x1234abcd5678ef02",hasResolvedTexture:true,vertexCount:24,triangleCount:12},
-  {index:2,name:"wheels",shader:"vehicle_tire",vertexCount:96,triangleCount:48}
+  {
+    index: 0,
+    name: "body",
+    shader: "vehicle_paint1",
+    textureName: "comet_checker",
+    textureHash: "0x1234abcd5678ef01",
+    hasResolvedTexture: true,
+    vertexCount: 24,
+    triangleCount: 12,
+  },
+  {
+    index: 1,
+    name: "glass",
+    shader: "vehicle_glass",
+    textureName: "comet_stripe",
+    textureHash: "0x1234abcd5678ef02",
+    hasResolvedTexture: true,
+    vertexCount: 24,
+    triangleCount: 12,
+  },
+  {
+    index: 2,
+    name: "wheels",
+    shader: "vehicle_tire",
+    vertexCount: 96,
+    triangleCount: 48,
+  },
 ];
 export function fixtureCar() {
-  const positions=[],uvs=[],indices=[];
-  const box=(cx,cy,cz,x,y,z)=>{
-    const corners=Array.from({length:8},(_,i)=>[cx+(i&1?x:-x),cy+(i&2?y:-y),cz+(i&4?z:-z)]);
-    for(const face of [[0,2,3,1],[4,5,7,6],[0,1,5,4],[2,6,7,3],[0,4,6,2],[1,3,7,5]]) {
-      const base=positions.length/3;face.forEach(i=>positions.push(...corners[i]));uvs.push(0,0,1,0,1,1,0,1);indices.push(base,base+1,base+2,base,base+2,base+3);
+  const positions = [],
+    uvs = [],
+    indices = [];
+  const box = (cx, cy, cz, x, y, z) => {
+    const corners = Array.from({ length: 8 }, (_, i) => [
+      cx + (i & 1 ? x : -x),
+      cy + (i & 2 ? y : -y),
+      cz + (i & 4 ? z : -z),
+    ]);
+    for (const face of [
+      [0, 2, 3, 1],
+      [4, 5, 7, 6],
+      [0, 1, 5, 4],
+      [2, 6, 7, 3],
+      [0, 4, 6, 2],
+      [1, 3, 7, 5],
+    ]) {
+      const base = positions.length / 3;
+      face.forEach((i) => positions.push(...corners[i]));
+      uvs.push(0, 0, 1, 0, 1, 1, 0, 1);
+      indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
     }
   };
-  box(0,0,.65,.95,2,.4);box(0,.1,1.2,.75,.85,.35);
-  for(const x of [-1,1])for(const y of [-1.3,1.3])box(x,y,.4,.18,.4,.4);
-  const chunks=[],u=(v,n=4)=>{const a=new Uint8Array(n),d=new DataView(a.buffer);n===2?d.setUint16(0,v,true):d.setUint32(0,v,true);chunks.push(a);},str=s=>{const a=new TextEncoder().encode(s);u(a.length,2);chunks.push(a);},f=values=>{const a=new Uint8Array(values.length*4),d=new DataView(a.buffer);values.forEach((v,i)=>d.setFloat32(i*4,v,true));chunks.push(a);};
-  chunks.push(new TextEncoder().encode("VMESH1"));u(1,2);u(10);u(0);str("comet.zft");str("vehicle materials");u(positions.length/3);f(positions);f(uvs);u(indices.length);indices.forEach(v=>u(v));f([-1.18,-2,0,1.18,2,1.55]);u(carParts.length);let first=0;for(const p of carParts){u(first);u(p.triangleCount*3);str(p.name);str(p.shader);first+=p.triangleCount*3;}
-  const out=new Uint8Array(chunks.reduce((n,a)=>n+a.length,0));let offset=0;chunks.forEach(a=>{out.set(a,offset);offset+=a.length;});return out.buffer;
+  box(0, 0, 0.65, 0.95, 2, 0.4);
+  box(0, 0.1, 1.2, 0.75, 0.85, 0.35);
+  for (const x of [-1, 1])
+    for (const y of [-1.3, 1.3]) box(x, y, 0.4, 0.18, 0.4, 0.4);
+  const chunks = [],
+    u = (v, n = 4) => {
+      const a = new Uint8Array(n),
+        d = new DataView(a.buffer);
+      n === 2 ? d.setUint16(0, v, true) : d.setUint32(0, v, true);
+      chunks.push(a);
+    },
+    str = (s) => {
+      const a = new TextEncoder().encode(s);
+      u(a.length, 2);
+      chunks.push(a);
+    },
+    f = (values) => {
+      const a = new Uint8Array(values.length * 4),
+        d = new DataView(a.buffer);
+      values.forEach((v, i) => d.setFloat32(i * 4, v, true));
+      chunks.push(a);
+    };
+  chunks.push(new TextEncoder().encode("VMESH1"));
+  u(1, 2);
+  u(10);
+  u(0);
+  str("comet.zft");
+  str("vehicle materials");
+  u(positions.length / 3);
+  f(positions);
+  f(uvs);
+  u(indices.length);
+  indices.forEach((v) => u(v));
+  f([-1.18, -2, 0, 1.18, 2, 1.55]);
+  u(carParts.length);
+  let first = 0;
+  for (const p of carParts) {
+    u(first);
+    u(p.triangleCount * 3);
+    str(p.name);
+    str(p.shader);
+    first += p.triangleCount * 3;
+  }
+  const out = new Uint8Array(chunks.reduce((n, a) => n + a.length, 0));
+  let offset = 0;
+  chunks.forEach((a) => {
+    out.set(a, offset);
+    offset += a.length;
+  });
+  return out.buffer;
 }
 function modelTexture(key) {
-  const out=new Uint8Array(image({maxDim:128})),d=new DataView(out.buffer),offset=28+d.getUint32(24,true),w=d.getUint32(8,true),h=d.getUint32(12,true);
-  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
-    const stripe=key.includes("stripe"),bright=stripe ? (x%32<12) : ((x>>4)+(y>>4))%2===0;
-    out.set(stripe?(bright?[115,218,232,255]:[22,45,65,255]):(bright?[255,90,157,255]:[242,225,240,255]),offset+(y*w+x)*4);
-  }return out.buffer;
+  const out = new Uint8Array(image({ maxDim: 128 })),
+    d = new DataView(out.buffer),
+    offset = 28 + d.getUint32(24, true),
+    w = d.getUint32(8, true),
+    h = d.getUint32(12, true);
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const stripe = key.includes("stripe"),
+        bright = stripe ? x % 32 < 12 : ((x >> 4) + (y >> 4)) % 2 === 0;
+      out.set(
+        stripe
+          ? bright
+            ? [115, 218, 232, 255]
+            : [22, 45, 65, 255]
+          : bright
+            ? [255, 90, 157, 255]
+            : [242, 225, 240, 255],
+        offset + (y * w + x) * 4,
+      );
+    }
+  return out.buffer;
 }
-const placements = Array.from({length:72},(_,i)=>({index:i,archetype:["prop_palm_01a","prop_streetlight_02","building_downtown_01","prop_bench_03"][i%4],position:[(i%9)*36-144,Math.floor(i/9)*32-112,(i%5)*2.5],rotation:[0,0,.38,.92],scale:[1,1,1],lodDist:150+i*5}));
+const placements = Array.from({ length: 72 }, (_, i) => ({
+  index: i,
+  archetype: [
+    "prop_palm_01a",
+    "prop_streetlight_02",
+    "building_downtown_01",
+    "prop_bench_03",
+  ][i % 4],
+  position: [(i % 9) * 36 - 144, Math.floor(i / 9) * 32 - 112, (i % 5) * 2.5],
+  rotation: [0, 0, 0.38, 0.92],
+  scale: [1, 1, 1],
+  lodDist: 150 + i * 5,
+}));
 
 const runners = [
   {
@@ -162,6 +276,14 @@ const pools = [
     textureCount: 6219,
   },
 ];
+pools.push(
+  ...Array.from({ length: 57 - pools.length }, (_, i) => ({
+    path: root + "/data/ttdb_world_" + i + ".ttpf",
+    name: "ttdb_world_" + i + ".ttpf",
+    category: ["props", "peds", "terrain"][i % 3],
+    textureCount: 800 + i * 137,
+  })),
+);
 const archives = [
   "levels",
   "common",
@@ -193,19 +315,31 @@ const models = Array.from({ length: 164 }, (_, i) => ({
   entryIndex: i,
   size: 1820400 + i * 1024,
 }));
-models.push(...["comet_hi.zft", "comet_batchlod.zft"].map((name,i) => ({...models[0],name,entryIndex:164+i})));
+models.push(
+  ...["comet_hi.zft", "comet_batchlod.zft"].map((name, i) => ({
+    ...models[0],
+    name,
+    entryIndex: 164 + i,
+  })),
+);
 function bootstrap() {
   return {
-    version: "0.3.0",
+    version: "0.5.0",
     build: "1.0.2.1",
     gameDir: enabled ? root : null,
     exeFound: enabled,
     rpfUnlocked: enabled,
     rpfCount: enabled ? 22 : 0,
-    ttpfCount: enabled ? 14 : 0,
+    ttpfCount: enabled ? pools.length : 0,
     runners,
     featuredModels: enabled
-      ? models.slice(0, 3).map((m) => ({ ...m, label: m.name }))
+      ? models.slice(0, 3).map((m) => ({
+          ...m,
+          label:
+            ["Pfister Comet S2", "Truffade Adder", "Bravado Banshee"][
+              models.indexOf(m)
+            ] || m.name,
+        }))
       : [],
     ttpfPools: enabled ? pools : [],
     rpfArchives: enabled ? archives : [],
@@ -221,6 +355,8 @@ function stage(kind, title, target, source) {
 }
 export async function demoInvoke(command, args = {}) {
   previewCalls.push({ command, args });
+  const v5 = v5Fixture(command, args, stage, fixtureMesh, fixtureMesh);
+  if (v5 !== undefined) return v5;
   switch (command) {
     case "studio_bootstrap":
       return bootstrap();
@@ -235,7 +371,8 @@ export async function demoInvoke(command, args = {}) {
     case "studio_index_models": {
       const items = models.filter(
         (m) =>
-          (args.hideLodVariants === false || !/_(hi|mid|low|batchlod|slod|lod)\./i.test(m.name)) &&
+          (args.hideLodVariants === false ||
+            !/_(hi|mid|low|batchlod|slod|lod)\./i.test(m.name)) &&
           (!args.category ||
             args.category === "all" ||
             m.category === args.category) &&
@@ -246,11 +383,29 @@ export async function demoInvoke(command, args = {}) {
         offset: args.offset,
         limit: args.limit,
         indexing: false,
-        categoryCounts: {all:5210,vehicles:1200,weapons:820,props:980,peds:1450,world:760},
+        categoryCounts: {
+          all: 5210,
+          vehicles: 1200,
+          weapons: 820,
+          props: 980,
+          peds: 1450,
+          world: 760,
+        },
         items: items.slice(args.offset, args.offset + args.limit),
       };
     }
     case "studio_inspect_rpf_model":
+      if (args.archiveChain?.includes("#mods"))
+        return {
+          name: "comet7_bumper.zdr",
+          vertexCount: 6,
+          triangleCount: 8,
+          boneCount: 0,
+          submeshes: [],
+          bones: [],
+          boundsMin: [-0.85, -0.12, -0.168],
+          boundsMax: [0.85, 0.12, 0.168],
+        };
       return {
         name: models[args.entryIndex]?.name || "comet.zft",
         ext: "zft",
@@ -262,19 +417,40 @@ export async function demoInvoke(command, args = {}) {
         boneCount: 5,
         submeshes: carParts,
         siblingZtd: "comet.ztd",
-        bones: [{index:0,name:"chassis",parent:-1,pos:[0,0,.65]}, ...[[-1,-1.3,.4],[1,-1.3,.4],[-1,1.3,.4],[1,1.3,.4]].map((pos,i)=>({index:i+1,name:"wheel_"+i,parent:0,pos}))],
+        bones: [
+          { index: 0, name: "chassis", parent: -1, pos: [0, 0, 0.65] },
+          ...[
+            [-1, -1.3, 0.4],
+            [1, -1.3, 0.4],
+            [-1, 1.3, 0.4],
+            [1, 1.3, 0.4],
+          ].map((pos, i) => ({
+            index: i + 1,
+            name: "wheel_" + i,
+            parent: 0,
+            pos,
+          })),
+        ],
         shaders: ["preview_clay"],
         textureNames: ["synthetic_preview"],
-        boundsMin: [-1.18,-2,0],
-        boundsMax: [1.18,2,1.55],
+        boundsMin: [-1.18, -2, 0],
+        boundsMax: [1.18, 2, 1.55],
       };
     case "studio_load_rpf_model_vmesh1":
     case "load_mesh_vmesh1":
-      return fixtureCar();
+      return args.entryIndex >= 18 && args.archiveChain?.includes("#mods")
+        ? partFixture(fixtureMesh())
+        : fixtureCar();
     case "studio_load_model_texture_vimg1":
       return modelTexture(args.textureKey);
     case "studio_parse_zmap_entities":
-      return {name:"downtown.zmap",total:placements.length,boundsMin:[-160,-130,0],boundsMax:[160,130,95],entities:placements};
+      return {
+        name: "downtown.zmap",
+        total: placements.length,
+        boundsMin: [-160, -130, 0],
+        boundsMax: [160, 130, 95],
+        entities: placements,
+      };
     case "studio_rpf_tree":
       return {
         archiveChain: args.archiveChain,
@@ -339,7 +515,17 @@ export async function demoInvoke(command, args = {}) {
         format: "XML (PSO) \u00b7 synthetic preview",
         size: 84200,
         editable: true,
-        text: args.entryIndex === 4 ? '<CMapData><entities>' + placements.map(e => `<Item type="CEntityDef"><archetypeName>${e.archetype}</archetypeName><position x="${e.position[0]}" y="${e.position[1]}" z="${e.position[2]}" /></Item>`).join("\n") + '</entities></CMapData>' : '<?xml version="1.0" encoding="UTF-8"?>\n<CHandlingDataMgr>\n  <HandlingData>\n    <Item type="CHandlingData">\n      <handlingName>COMET</handlingName>\n      <fMass value="1450.0" />\n      <fInitialDriveForce value="0.32" />\n      <fInitialDriveMaxFlatVel value="156.0" />\n      <fBrakeForce value="0.85" />\n    </Item>\n  </HandlingData>\n</CHandlingDataMgr>',
+        text:
+          args.entryIndex === 4
+            ? "<CMapData><entities>" +
+              placements
+                .map(
+                  (e) =>
+                    `<Item type="CEntityDef"><archetypeName>${e.archetype}</archetypeName><position x="${e.position[0]}" y="${e.position[1]}" z="${e.position[2]}" /></Item>`,
+                )
+                .join("\n") +
+              "</entities></CMapData>"
+            : '<?xml version="1.0" encoding="UTF-8"?>\n<CHandlingDataMgr>\n  <HandlingData>\n    <Item type="CHandlingData">\n      <handlingName>COMET</handlingName>\n      <fMass value="1450.0" />\n      <fInitialDriveForce value="0.32" />\n      <fInitialDriveMaxFlatVel value="156.0" />\n      <fBrakeForce value="0.85" />\n    </Item>\n  </HandlingData>\n</CHandlingDataMgr>',
         hexBytes: Array.from({ length: 256 }, (_, i) => i),
       };
     case "studio_list_ztd_textures":

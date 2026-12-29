@@ -71,7 +71,11 @@ export function mount(ctx, options = {}) {
           ? "Saved: " + (result.path || "VISE Mod .zip")
           : "Installed: " + name.value + " \u00b7 " + r.label;
         ctx.toast(feedback.textContent);
-        if (!zip) await loadInstalled();
+        if (!zip) {
+          feedback.textContent +=
+            " ? " + (result.reload || "DevBridge status unavailable");
+          await loadInstalled();
+        }
       }
     } catch (e) {
       if (life.alive) feedback.textContent = String(e.message || e);
@@ -80,18 +84,14 @@ export function mount(ctx, options = {}) {
       if (life.alive) update();
     }
   }
-  const install = button(
-      "Install to Active VISE Runner",
-      () => build(false),
-      "accent",
-    ),
-    zip = button("Export VISE Mod .zip", () => build(true));
+  const install = button("Install & Push Live", () => build(false), "accent"),
+    zip = button("Export Mod ZIP", () => build(true));
   actions.append(install, zip);
   function update() {
     install.disabled =
       busy || !ctx.state.staged.length || !ctx.runner() || !name.value.trim();
     zip.disabled = busy || !ctx.state.staged.length || !name.value.trim();
-    install.textContent = busy ? "Working..." : "Install to Active VISE Runner";
+    install.textContent = busy ? "Working..." : "Install & Push Live";
   }
   function paint() {
     changes.replaceChildren();
@@ -102,12 +102,14 @@ export function mount(ctx, options = {}) {
         el(
           "p",
           "",
-          "Replace a texture, swap a 3D model, or edit an XML file to build a VISE mod.",
+          "Stage vehicle parts, models, textures, configs, or animation scripts to build your VISE mod.",
         ),
       );
       const links = el("div", "card-actions");
       for (const [v, label] of [
-        ["models", "3D Models"],
+        ["vehicles", "Vehicles"],
+        ["models", "Models"],
+        ["animations", "Animations"],
         ["textures", "Textures"],
         ["archives", "Archives"],
       ])
@@ -135,7 +137,13 @@ export function mount(ctx, options = {}) {
           el(
             "span",
             "kind-chip",
-            c.kind === "texture" ? "DGTEX" : c.kind === "model" ? "GLB" : "XML",
+            c.kind === "script"
+              ? "LUAU"
+              : c.kind === "texture"
+                ? "DGTEX"
+                : c.kind === "model"
+                  ? "GLB"
+                  : "XML",
           ),
           text,
           el("span", "mono", bytes(c.sizeBytes)),

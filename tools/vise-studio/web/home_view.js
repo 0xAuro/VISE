@@ -32,6 +32,20 @@ export function mount(ctx) {
   const cards = [
     [
       "model",
+      "Vehicles",
+      "Find your car by name. Tune handling, attach parts, or align a replacement.",
+      "Open Vehicles",
+      () => route("vehicles"),
+    ],
+    [
+      "meta",
+      "Animations",
+      "Build animation states, connect transitions, and test signals live.",
+      "Open Animations",
+      () => route("animations"),
+    ],
+    [
+      "model",
       "Browse & Edit 3D Models",
       "View GTA VI vehicles, peds, props & weapons in 3D. Export to Blender or swap in your own .glb.",
       "Open 3D Models",
@@ -46,17 +60,17 @@ export function mount(ctx) {
     ],
     [
       "archive",
-      "Explore RPF9 Archives & XML",
-      "Explore decrypted packs and nested archives. Edit XML and meta files, or extract an asset.",
+      "Archives & Configs",
+      "Find explained game configs, edit visual parameters, inspect placements, or explore raw RPF9 archives.",
       "Open Archives",
       () => route("archives"),
     ],
     [
       "folder",
-      "Open External Model or Runner Mods",
-      "Preview a local .glb / .obj, or inspect the mods installed in your active VISE runner.",
-      "Open .glb / .obj",
-      () => ctx.run(ctx.pickModel),
+      "Staged Mod",
+      "Review vehicle parts, models, textures, config edits, and animation scripts. Install, push live, or export your mod.",
+      "Open Staged Mod",
+      () => route("staged"),
     ],
   ];
   for (const [kind, title, desc, label, fn] of cards) {
@@ -66,6 +80,7 @@ export function mount(ctx) {
     actions.append(button(label, fn, "accent"));
     if (kind === "folder")
       actions.append(
+        button("Open .glb / .obj", () => ctx.run(ctx.pickModel)),
         button("View Runner Mods", () =>
           ctx.show("staged", { installed: true }),
         ),

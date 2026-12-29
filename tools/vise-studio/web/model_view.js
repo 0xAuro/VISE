@@ -38,12 +38,18 @@ export function decodeMesh(payload) {
   const submeshes = [];
   if (flags & 8) {
     const total = r.u32();
-    if (total > (r.bytes.length - r.offset) / 12) throw Error("Truncated submesh table");
+    if (total > (r.bytes.length - r.offset) / 12)
+      throw Error("Truncated submesh table");
     let end = 0;
     for (let index = 0; index < total; index++) {
-      const start = r.u32(), count = r.u32(), name = r.str(), material = r.str();
-      if (start !== end || !count || count % 3 || start + count > n) throw Error("Invalid submesh range");
-      end = start + count; submeshes.push({index, start, count, name, material});
+      const start = r.u32(),
+        count = r.u32(),
+        name = r.str(),
+        material = r.str();
+      if (start !== end || !count || count % 3 || start + count > n)
+        throw Error("Invalid submesh range");
+      end = start + count;
+      submeshes.push({ index, start, count, name, material });
     }
     if (end !== n) throw Error("Submeshes must cover mesh indices");
   }
@@ -62,7 +68,8 @@ export function decodeMesh(payload) {
     indices,
     min,
     max,
-    count, submeshes,
+    count,
+    submeshes,
   };
 }
 const sub = (a, b) => a.map((v, i) => v - b[i]),
@@ -168,15 +175,24 @@ export function mount(ctx) {
     o.value = v;
     mode.append(o);
   });
-  let mesh,
+  let overlay = null,
+    overlayCleanup = [],
+    highlighted = -1,
+    mesh,
     gl,
     program,
     vao,
     indexBuffer,
     wireBuffer,
     gridVao,
-    boundsVao, bonesVao, jointsVao, boneLines = 0, boneJoints = 0, bones = false,
-    parts = [], detail = {},
+    boundsVao,
+    bonesVao,
+    jointsVao,
+    boneLines = 0,
+    boneJoints = 0,
+    bones = false,
+    parts = [],
+    detail = {},
     frameId = 0,
     radius = 1,
     target = [0, 0, 0],
@@ -189,14 +205,24 @@ export function mount(ctx) {
     drag = null,
     lastTime = 0;
   const fittedDistance = () => {
-    const aspect = Math.max(.1, canvas.clientWidth / Math.max(1, canvas.clientHeight));
-    return radius * 1.22 / Math.sin(Math.atan(Math.tan(Math.PI / 8) * Math.min(1, aspect)));
+    const aspect = Math.max(
+      0.1,
+      canvas.clientWidth / Math.max(1, canvas.clientHeight),
+    );
+    return (
+      (radius * 1.22) /
+      Math.sin(Math.atan(Math.tan(Math.PI / 8) * Math.min(1, aspect)))
+    );
   };
   const resources = [];
   const control = [];
   const frame = button("Frame (F)", () => {
     if (mesh) {
-      target = mesh.min.map((v, i) => (v + mesh.max[i]) / 2);
+      const framed = overlay?.isolate ? overlay.mesh : mesh;
+      target = framed.min.map(
+        (v, i) =>
+          (v + framed.max[i]) / 2 + (overlay?.isolate ? overlay.offset[i] : 0),
+      );
       distance = fittedDistance();
       yaw = 0.8;
       pitch = 0.4;
@@ -232,17 +258,39 @@ export function mount(ctx) {
   replaceBtn.title = ctx.asset.external
     ? "Choose a donor game model in the catalog to replace"
     : "Stage a GLB replacement";
-  const presets = [["Front", -Math.PI / 2, 0], ["Side", 0, 0], ["Top", -Math.PI / 2, Math.PI / 2 - .0001], ["Iso", .8, .4]].map(([label, y, p]) => button(label, () => { yaw = y; pitch = p; root.dataset.camera = label; }));
+  const presets = [
+    ["Front", -Math.PI / 2, 0],
+    ["Side", 0, 0],
+    ["Top", -Math.PI / 2, Math.PI / 2 - 0.0001],
+    ["Iso", 0.8, 0.4],
+  ].map(([label, y, p]) =>
+    button(label, () => {
+      yaw = y;
+      pitch = p;
+      root.dataset.camera = label;
+    }),
+  );
   const bonesBtn = button("Bones", () => {
-    bones = !bones; bonesBtn.setAttribute("aria-pressed", String(bones));
+    bones = !bones;
+    bonesBtn.setAttribute("aria-pressed", String(bones));
   });
   bonesBtn.setAttribute("aria-pressed", "false");
   const shot = button("Screenshot", () => {
     render(performance.now(), false);
-    canvas.toBlob(blob => { if (blob) download(blob, ctx.asset.name.replace(/\.[^.]+$/, "") + ".png", "image/png"); }, "image/png");
+    canvas.toBlob((blob) => {
+      if (blob)
+        download(
+          blob,
+          ctx.asset.name.replace(/\.[^.]+$/, "") + ".png",
+          "image/png",
+        );
+    }, "image/png");
   });
   toolbar.append(
-    ...presets, frame, bonesBtn, shot,
+    ...presets,
+    frame,
+    bonesBtn,
+    shot,
     mode,
     boundsBtn,
     gridBtn,
@@ -250,7 +298,17 @@ export function mount(ctx) {
     exportBtn,
     replaceBtn,
   );
-  control.push(...presets, frame, mode, boundsBtn, gridBtn, turnBtn, exportBtn, bonesBtn, shot);
+  control.push(
+    ...presets,
+    frame,
+    mode,
+    boundsBtn,
+    gridBtn,
+    turnBtn,
+    exportBtn,
+    bonesBtn,
+    shot,
+  );
   control.forEach((b) => (b.disabled = true));
   root.append(canvas, hud, message, hint, toolbar);
   ctx.stage.append(root);
@@ -293,13 +351,22 @@ export function mount(ctx) {
       gl.vertexAttrib3f(1, 0, 0, 1);
     }
     if (uvs) {
-      buffer(uvs); gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 0, 0);
-    } else { gl.disableVertexAttribArray(2); gl.vertexAttrib2f(2, 0, 0); }
+      buffer(uvs);
+      gl.enableVertexAttribArray(2);
+      gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 0, 0);
+    } else {
+      gl.disableVertexAttribArray(2);
+      gl.vertexAttrib2f(2, 0, 0);
+    }
     resources.push(() => gl.deleteVertexArray(v));
     return v;
   }
   function init() {
-    gl = canvas.getContext("webgl2", { antialias: false, alpha: false, preserveDrawingBuffer: true });
+    gl = canvas.getContext("webgl2", {
+      antialias: false,
+      alpha: false,
+      preserveDrawingBuffer: true,
+    });
     if (!gl)
       throw new Error(
         "WebGL2 is unavailable on this device. Geometry was decoded successfully.",
@@ -319,16 +386,27 @@ layout(location=0) in vec3 position;layout(location=1) in vec3 normal;layout(loc
       compile(
         gl.FRAGMENT_SHADER,
         `#version 300 es
-precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform int lit;uniform bool textured;uniform sampler2D diffuse;out vec4 result;void main(){vec4 base=textured?texture(diffuse,texcoord):vec4(color,1.0);if(base.a<.08)discard;float l=lit==1?.32+.68*max(dot(normalize(n),normalize(vec3(.5,-.6,1.0))),0.0):1.0;result=vec4(lit==2?normalize(n)*.5+.5:base.rgb*l,base.a);}`,
+precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform float opacity;uniform int lit;uniform bool textured;uniform sampler2D diffuse;out vec4 result;void main(){vec4 base=textured?texture(diffuse,texcoord):vec4(color,1.0);if(base.a<.08)discard;float l=lit==1?.32+.68*max(dot(normalize(n),normalize(vec3(.5,-.6,1.0))),0.0):1.0;result=vec4(lit==2?normalize(n)*.5+.5:base.rgb*l,base.a*opacity);}`,
       ),
     );
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS))
       throw new Error(gl.getProgramInfoLog(program));
     gl.useProgram(program);
-    const fallback = gl.createTexture(); resources.push(() => gl.deleteTexture(fallback));
+    const fallback = gl.createTexture();
+    resources.push(() => gl.deleteTexture(fallback));
     gl.bindTexture(gl.TEXTURE_2D, fallback);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255,255,255,255]));
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA8,
+      1,
+      1,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([255, 255, 255, 255]),
+    );
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     vao = makeVao(mesh.positions, buildNormals(mesh), mesh.uvs);
     indexBuffer = buffer(mesh.indices, gl.ELEMENT_ARRAY_BUFFER);
@@ -372,16 +450,22 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform int 
       for (const bit of [1, 2, 4])
         if (!(i & bit)) b.push(...p[i], ...p[i | bit]);
     boundsVao = makeVao(new Float32Array(b));
-    const joints = [], segments = [], byIndex = new Map((detail.bones || []).map(b => [b.index, b]));
+    const joints = [],
+      segments = [],
+      byIndex = new Map((detail.bones || []).map((b) => [b.index, b]));
     for (const b of detail.bones || []) {
       if (!b.pos?.every(Number.isFinite)) continue;
       joints.push(...b.pos);
       const parent = byIndex.get(b.parent);
-      if (parent?.pos?.every(Number.isFinite)) segments.push(...parent.pos, ...b.pos);
+      if (parent?.pos?.every(Number.isFinite))
+        segments.push(...parent.pos, ...b.pos);
     }
-    bonesVao = makeVao(new Float32Array(segments)); jointsVao = makeVao(new Float32Array(joints));
-    boneLines = segments.length / 3; boneJoints = joints.length / 3;
-    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    bonesVao = makeVao(new Float32Array(segments));
+    jointsVao = makeVao(new Float32Array(joints));
+    boneLines = segments.length / 3;
+    boneJoints = joints.length / 3;
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.enable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
   }
@@ -420,6 +504,7 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform int 
     );
     const color = gl.getUniformLocation(program, "color"),
       lit = gl.getUniformLocation(program, "lit");
+    gl.uniform1f(gl.getUniformLocation(program, "opacity"), 1);
     gl.uniform1i(gl.getUniformLocation(program, "textured"), 0);
     gl.uniform1i(lit, 0);
     if (grid) {
@@ -435,15 +520,51 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform int 
     );
     let draws = 0;
     for (const part of parts) {
-      if (!part.visible || !part.count) continue;
-      const textured = mode.value === "Textured" && !!part.texture && !!mesh.uvs;
-      gl.uniform1i(gl.getUniformLocation(program, "textured"), textured ? 1 : 0);
-      if (textured) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, part.texture); }
-      const wire = mode.value === "Wireframe";
+      if (!part.visible || !part.count || overlay?.isolate) continue;
+      const ghost = overlay?.mode === "ghost";
+      gl.uniform1f(gl.getUniformLocation(program, "opacity"), ghost ? 0.28 : 1);
+      gl.uniform3f(
+        color,
+        ghost ? 0.45 : 0.78,
+        ghost ? 0.66 : 0.76,
+        ghost ? 1 : 0.83,
+      );
+      const textured =
+        !ghost && mode.value === "Textured" && !!part.texture && !!mesh.uvs;
+      gl.uniform1i(
+        gl.getUniformLocation(program, "textured"),
+        textured ? 1 : 0,
+      );
+      if (textured) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, part.texture);
+      }
+      const wire = ghost || mode.value === "Wireframe";
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wire ? wireBuffer : indexBuffer);
-      gl.drawElements(wire ? gl.LINES : gl.TRIANGLES, part.count * (wire ? 2 : 1), gl.UNSIGNED_INT, part.start * 4 * (wire ? 2 : 1));
+      gl.drawElements(
+        wire ? gl.LINES : gl.TRIANGLES,
+        part.count * (wire ? 2 : 1),
+        gl.UNSIGNED_INT,
+        part.start * 4 * (wire ? 2 : 1),
+      );
       draws++;
     }
+    if (overlay) {
+      gl.uniform1f(gl.getUniformLocation(program, "opacity"), 1);
+      gl.uniform1i(gl.getUniformLocation(program, "textured"), 0);
+      gl.uniform1i(lit, 1);
+      gl.uniform3f(color, 0.9, 0.48, 0.68);
+      gl.bindVertexArray(overlay.vao);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, overlay.index);
+      gl.drawElements(
+        gl.TRIANGLES,
+        overlay.mesh.indices.length,
+        gl.UNSIGNED_INT,
+        0,
+      );
+      draws++;
+    }
+    gl.uniform1f(gl.getUniformLocation(program, "opacity"), 1);
     root.dataset.drawCalls = String(draws);
     gl.uniform1i(gl.getUniformLocation(program, "textured"), 0);
     if (bounds) {
@@ -453,10 +574,27 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform int 
       gl.drawArrays(gl.LINES, 0, 24);
     }
     if (bones && boneJoints) {
-      gl.disable(gl.DEPTH_TEST); gl.uniform1i(lit, 0); gl.uniform3f(color, 1, .34, .62);
-      gl.bindVertexArray(bonesVao); gl.drawArrays(gl.LINES, 0, boneLines);
-      gl.bindVertexArray(jointsVao); gl.drawArrays(gl.POINTS, 0, boneJoints);
+      gl.disable(gl.DEPTH_TEST);
+      gl.uniform1i(lit, 0);
+      gl.uniform3f(color, 1, 0.34, 0.62);
+      gl.bindVertexArray(bonesVao);
+      gl.drawArrays(gl.LINES, 0, boneLines);
+      gl.bindVertexArray(jointsVao);
+      gl.drawArrays(gl.POINTS, 0, boneJoints);
       gl.enable(gl.DEPTH_TEST);
+    }
+    if (highlighted >= 0) {
+      const index = (detail.bones || [])
+        .filter((b) => b.pos?.every(Number.isFinite))
+        .findIndex((b) => b.index === highlighted);
+      if (index >= 0) {
+        gl.disable(gl.DEPTH_TEST);
+        gl.uniform1i(lit, 0);
+        gl.uniform3f(color, 0.3, 1, 0.8);
+        gl.bindVertexArray(jointsVao);
+        gl.drawArrays(gl.POINTS, index, 1);
+        gl.enable(gl.DEPTH_TEST);
+      }
     }
     root.dataset.bonesVisible = String(bones && boneJoints > 0);
     if (schedule) frameId = window.requestAnimationFrame(render);
@@ -516,7 +654,10 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform int 
   });
   life.ready = (async () => {
     try {
-      const [payload, loadedDetail] = await Promise.all([ctx.loadMesh(), ctx.loadDetail ? ctx.loadDetail() : {}]);
+      const [payload, loadedDetail] = await Promise.all([
+        ctx.loadMesh(),
+        ctx.loadDetail ? ctx.loadDetail() : {},
+      ]);
       detail = loadedDetail || {};
       if (!life.alive) return;
       mesh = decodeMesh(payload);
@@ -529,31 +670,61 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform int 
       hud.lastChild.textContent = `${mesh.count.toLocaleString()} verts · ${(mesh.indices.length / 3).toLocaleString()} tris · 1 submesh`;
       hud.append(el("div", "", `${mesh.material} · LOD ${mesh.lod}`));
       let start = 0;
-      const metadata = new Map((detail.submeshes || []).map(p => [p.index, p]));
-      const ranges = mesh.submeshes.length ? mesh.submeshes : (detail.submeshes?.length ? [...detail.submeshes].sort((a,b) => a.index-b.index) : [{index:0, triangleCount:mesh.indices.length / 3}]);
-      parts = ranges.map(range => {
-        const p = {...range, ...metadata.get(range.index)};
-        const count = range.count ?? p.triangleCount * 3, first = range.start ?? start;
-        if (!Number.isSafeInteger(count) || count < 0 || first !== start || first + count > mesh.indices.length) throw Error("Submesh ranges do not match VMESH1");
-        const part = {...p, start:first, count, visible:true, texture:null}; start += count; return part;
+      const metadata = new Map(
+        (detail.submeshes || []).map((p) => [p.index, p]),
+      );
+      const ranges = mesh.submeshes.length
+        ? mesh.submeshes
+        : detail.submeshes?.length
+          ? [...detail.submeshes].sort((a, b) => a.index - b.index)
+          : [{ index: 0, triangleCount: mesh.indices.length / 3 }];
+      parts = ranges.map((range) => {
+        const p = { ...range, ...metadata.get(range.index) };
+        const count = range.count ?? p.triangleCount * 3,
+          first = range.start ?? start;
+        if (
+          !Number.isSafeInteger(count) ||
+          count < 0 ||
+          first !== start ||
+          first + count > mesh.indices.length
+        )
+          throw Error("Submesh ranges do not match VMESH1");
+        const part = {
+          ...p,
+          start: first,
+          count,
+          visible: true,
+          texture: null,
+        };
+        start += count;
+        return part;
       });
-      if (start !== mesh.indices.length) throw Error("Submesh ranges do not cover VMESH1");
+      if (start !== mesh.indices.length)
+        throw Error("Submesh ranges do not cover VMESH1");
       init();
-      hud.querySelector("span").textContent = `${mesh.count.toLocaleString()} verts | ${(mesh.indices.length / 3).toLocaleString()} tris | ${parts.length} parts`;
+      hud.querySelector("span").textContent =
+        `${mesh.count.toLocaleString()} verts | ${(mesh.indices.length / 3).toLocaleString()} tris | ${parts.length} parts`;
       bonesBtn.disabled = !boneJoints;
       control.forEach((b) => (b.disabled = false));
       bonesBtn.disabled = !boneJoints;
       replaceBtn.disabled = !!ctx.asset.external;
       frameId = window.requestAnimationFrame(render);
-      await Promise.all(parts.map(async part => {
-        const key = part.textureName || part.textureHash;
-        if (!key || !ctx.loadTexture) return;
-        try {
-          const image = decodeImage(await ctx.loadTexture(key));
-          if (life.alive && !part.replaced) upload(part, image);
-        } catch (error) { if (life.alive) ctx.log(`Texture ${key}: ${error.message || error}; using Lit Clay`); }
-      }));
-      root.dataset.textures = String(parts.filter(p => p.texture).length);
+      await Promise.all(
+        parts.map(async (part) => {
+          const key = part.textureName || part.textureHash;
+          if (!key || !ctx.loadTexture) return;
+          try {
+            const image = decodeImage(await ctx.loadTexture(key));
+            if (life.alive && !part.replaced) upload(part, image);
+          } catch (error) {
+            if (life.alive)
+              ctx.log(
+                `Texture ${key}: ${error.message || error}; using Lit Clay`,
+              );
+          }
+        }),
+      );
+      root.dataset.textures = String(parts.filter((p) => p.texture).length);
       ctx.log(
         `Loaded ${ctx.asset.name} · ${mesh.count.toLocaleString()} vertices`,
       );
@@ -564,21 +735,100 @@ precision highp float;in vec3 n;in vec2 texcoord;uniform vec3 color;uniform int 
   function upload(part, image) {
     if (!life.alive || !gl) return;
     if (!part.texture) {
-      part.texture = gl.createTexture(); const texture = part.texture;
+      part.texture = gl.createTexture();
+      const texture = part.texture;
       resources.push(() => gl.deleteTexture(texture));
     }
     gl.bindTexture(gl.TEXTURE_2D, part.texture);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, image.width, image.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, image.rgba);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA8,
+      image.width,
+      image.height,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      image.rgba,
+    );
+    gl.texParameteri(
+      gl.TEXTURE_2D,
+      gl.TEXTURE_MIN_FILTER,
+      gl.LINEAR_MIPMAP_LINEAR,
+    );
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.generateMipmap(gl.TEXTURE_2D);
-    root.dataset.textures = String(parts.filter(p => p.texture).length);
+    root.dataset.textures = String(parts.filter((p) => p.texture).length);
   }
-  life.setPartVisible = (index, visible) => { const p = parts.find(p => p.index === index); if (p) p.visible = visible; };
-  life.replaceTexture = (index, image) => {
-    const p = parts.find(p => p.index === index);
-    if (p) { p.replaced = true; upload(p, image); mode.value = "Textured"; root.dataset.replacedTexture = String(index); }
+  life.setPartVisible = (index, visible) => {
+    const p = parts.find((p) => p.index === index);
+    if (p) p.visible = visible;
   };
+  life.replaceTexture = (index, image) => {
+    const p = parts.find((p) => p.index === index);
+    if (p) {
+      p.replaced = true;
+      upload(p, image);
+      mode.value = "Textured";
+      root.dataset.replacedTexture = String(index);
+    }
+  };
+  life.clearOverlayMesh = () => {
+    overlayCleanup
+      .splice(0)
+      .reverse()
+      .forEach((fn) => fn());
+    overlay = null;
+    delete root.dataset.overlay;
+    delete root.dataset.isolate;
+    if (mesh) {
+      radius = Math.max(
+        0.001,
+        Math.hypot(...mesh.min.map((v, i) => mesh.max[i] - v)) / 2,
+      );
+      frame.click();
+    }
+  };
+  life.setOverlayMesh = (payload, options = {}) => {
+    if (!life.alive || !gl) return;
+    const decoded = decodeMesh(payload),
+      offset = options.offset || [0, 0, 0];
+    life.clearOverlayMesh();
+    const positions = new Float32Array(decoded.positions);
+    for (let i = 0; i < positions.length; i++) positions[i] += offset[i % 3];
+    const start = resources.length;
+    const v = makeVao(positions, buildNormals(decoded), decoded.uvs),
+      index = buffer(decoded.indices, gl.ELEMENT_ARRAY_BUFFER);
+    overlayCleanup = resources.splice(start);
+    overlay = {
+      mesh: decoded,
+      vao: v,
+      index,
+      offset,
+      mode: options.mode || "attach",
+      isolate: !!options.isolate,
+    };
+    root.dataset.overlay = overlay.mode;
+    root.dataset.isolate = String(overlay.isolate);
+    if (overlay.isolate) {
+      target = decoded.min.map((v, i) => (v + decoded.max[i]) / 2 + offset[i]);
+      radius = Math.max(
+        0.001,
+        Math.hypot(...decoded.min.map((v, i) => decoded.max[i] - v)) / 2,
+      );
+      distance = fittedDistance();
+    }
+  };
+  life.highlightBone = (index) => {
+    highlighted = index;
+    root.dataset.highlightedBone = String(index);
+  };
+  life.add(() =>
+    overlayCleanup
+      .splice(0)
+      .reverse()
+      .forEach((fn) => fn()),
+  );
   return life;
 }

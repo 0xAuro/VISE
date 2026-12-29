@@ -55,6 +55,16 @@ export function mount(ctx, options = {}) {
     if (!select.value && select.options.length) select.selectedIndex = 0;
   }
   bar.append(
+    button("Browse .ztd Dictionaries", () =>
+      ctx.show("archives", {
+        archiveChain: [
+          ctx.state.bootstrap.rpfArchives.find((a) =>
+            /textures|packs/i.test(a.name),
+          )?.path,
+        ].filter(Boolean),
+        filterKind: "texture",
+      }),
+    ),
     pills,
     select,
     button("Open Local .dgtex/.png", () =>
