@@ -133,6 +133,30 @@ export function mountPose(ctx, host, inspector, life) {
       safe(async () => copy(await build())),
     ),
     button(
+      "Export .zcd",
+      safe(async () => {
+        const res = await ctx.invoke("studio_export_zcd_from_pose", {
+          name: name.value,
+          bones: structuredClone(bones),
+        });
+        if (life.alive && res.saved)
+          message.textContent = `Exported add-on ${res.filename} (${res.byteSize} bytes)`;
+      }),
+    ),
+    button(
+      "Stage Add-on .zcd",
+      safe(async () => {
+        const staged = await ctx.invoke("studio_stage_addon_zcd_from_pose", {
+          name: name.value,
+          bones: structuredClone(bones),
+        });
+        await ctx.refreshStaged();
+        if (life.alive)
+          message.textContent = `Non-replacing add-on ${staged.target} staged`;
+      }),
+      "accent",
+    ),
+    button(
       "Stage Pose Script",
       safe(async () => {
         await ctx.invoke("studio_stage_fk_pose", {
@@ -143,7 +167,6 @@ export function mountPose(ctx, host, inspector, life) {
         if (life.alive)
           message.textContent = `scripts/${name.value}.luau staged`;
       }),
-      "accent",
     ),
   );
   surface.append(canvas);

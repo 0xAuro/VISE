@@ -164,12 +164,51 @@ export function mount(ctx, options = {}) {
         await sync();
       }),
     );
+  let lastOpenedAsset = null;
+  async function importLocalAnim() {
+    const path = await ctx.invoke("pick_file", {
+      title: "Import custom .mrf, .zcd, or .vanim.json",
+      extensions: ["mrf", "zcd", "json"],
+    });
+    if (!path) return;
+    const ext = path.split(".").pop()?.toLowerCase() || "";
+    if (ext === "json") {
+      await openAsset({ path, ext: "vanim" });
+    } else {
+      await openAsset({ path, ext });
+    }
+  }
+  async function exportMrf() {
+    if (!graph.states.length) throw Error("Add a state before exporting .mrf.");
+    const res = await ctx.invoke("studio_export_anim_mrf", { graph });
+    if (!life.alive) return;
+    if (res.saved) {
+      ctx.toast(`Exported add-on ${res.filename} (${res.byteSize} bytes)`);
+    }
+  }
+  async function stageAddonMrf() {
+    if (!graph.states.length) throw Error("Add a state before staging add-on .mrf.");
+    const staged = await ctx.invoke("studio_stage_addon_mrf", { graph });
+    await ctx.refreshStaged();
+    if (life.alive) {
+      ctx.toast(`Staged non-replacing add-on ${staged.target}`);
+    }
+  }
+  const importBtn = button("Import .mrf / .zcd", safe(importLocalAnim));
+  importBtn.title = "Import custom .mrf MoVE graph, .zcd clip dictionary, or Blender .vanim.json";
+  const exportMrfBtn = button("Export .mrf", safe(exportMrf));
+  exportMrfBtn.title = "Compile current MoVE v19 graph to a standalone add-on .mrf binary";
+  const stageAddonBtn = button("Stage Add-on .mrf", safe(stageAddonMrf), "accent");
+  stageAddonBtn.title = "Stage compiled .mrf into stream/addon/ (mounts without replacing original animations)";
   toolbar.append(
     add,
+    importBtn,
+    exportMrfBtn,
+    stageAddonBtn,
     simulate,
     liveBtn,
     button("Export Luau", safe(exportGraph)),
-    button("Stage into Mod", safe(stageGraph), "accent"),
+    button("Stage into Mod", safe(stageGraph)),
     button("Frame Graph", frameGraph),
   );
   const connection = el("span", "pill", "DevBridge · Offline"),
@@ -743,16 +782,20 @@ export function mount(ctx, options = {}) {
             "model-row",
           ),
         );
-      for (const kind of ["mrf", "zcd"])
+      for (const [label, exts, modeExt] of [
+        ["Import Local .mrf", ["mrf"], "mrf"],
+        ["Import Local .zcd", ["zcd"], "zcd"],
+        ["Import Blender .vanim.json", ["json"], "vanim"],
+      ])
         left.append(
           button(
-            "Import Local ." + kind,
+            label,
             safe(async () => {
               const path = await ctx.invoke("pick_file", {
                 title: "Import animation",
-                extensions: [kind],
+                extensions: exts,
               });
-              if (path) await openAsset({ path, ext: kind });
+              if (path) await openAsset({ path, ext: modeExt });
             }),
           ),
         );
@@ -935,17 +978,21 @@ export function mount(ctx, options = {}) {
   }
   async function openAsset(a) {
     const id = ++assetSeq;
+    lastOpenedAsset = a;
     const kind = a.ext || a.name.split(".").pop();
-    const d = await ctx.invoke(
-      `studio_inspect_${a.path ? "local" : "rpf"}_${kind}`,
-      a.path
-        ? { path: a.path, ...(kind === "mrf" ? { dictName: null } : {}) }
-        : {
-            archiveChain: a.archiveChain,
-            entryIndex: a.entryIndex,
-            ...(kind === "mrf" ? { dictName: null } : {}),
-          },
-    );
+    const d =
+      kind === "vanim"
+        ? await ctx.invoke("studio_import_vanim_json", { path: a.path })
+        : await ctx.invoke(
+            `studio_inspect_${a.path ? "local" : "rpf"}_${kind}`,
+            a.path
+              ? { path: a.path, ...(kind === "mrf" ? { dictName: null } : {}) }
+              : {
+                  archiveChain: a.archiveChain,
+                  entryIndex: a.entryIndex,
+                  ...(kind === "mrf" ? { dictName: null } : {}),
+                },
+          );
     if (!life.alive || id !== assetSeq) return;
     if (!d.valid) throw Error("Animation asset is invalid");
     if (kind === "mrf") {
@@ -958,8 +1005,38 @@ export function mount(ctx, options = {}) {
     drawer.hidden = false;
     drawer.replaceChildren();
     const header = el("div", "clip-header");
+    const exportZcdBtn = button(
+      "Export .zcd",
+      safe(async () => {
+        const res = a.path
+          ? kind === "vanim"
+            ? await ctx.invoke("studio_export_vanim_to_zcd", { path: a.path })
+            : null
+          : await ctx.invoke("studio_export_rpf_anim", {
+              archiveChain: a.archiveChain,
+              entryIndex: a.entryIndex,
+              ext: "zcd",
+            });
+        if (res?.saved) ctx.toast(`Exported ${res.filename} (${res.byteSize} bytes)`);
+      }),
+    );
+    const stageAddonZcdBtn = a.path
+      ? button(
+          "Stage Add-on .zcd",
+          safe(async () => {
+            const staged = await ctx.invoke("studio_stage_local_addon_anim", {
+              path: a.path,
+            });
+            await ctx.refreshStaged();
+            ctx.toast(`Staged non-replacing add-on ${staged.target}`);
+          }),
+          "accent",
+        )
+      : null;
     header.append(
       el("h3", "", `${d.name} · ${d.clipCount} clips`),
+      ...(a.path && kind === "zcd" ? [] : [exportZcdBtn]),
+      ...(stageAddonZcdBtn ? [stageAddonZcdBtn] : []),
       button("Collapse Clips", () => (drawer.hidden = true)),
       button("Export Clip JSON", () => {
         const ids = [...new Set(d.clips.flatMap((c) => c.boneIds))].sort(

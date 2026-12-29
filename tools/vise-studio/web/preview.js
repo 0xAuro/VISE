@@ -609,7 +609,37 @@ export async function demoInvoke(command, args = {}) {
     case "export_ttpf_png":
     case "studio_export_ztd_png":
     case "studio_extract_rpf_entry":
-      return { saved: false, message: "Browser preview: no files written." };
+    case "studio_export_anim_mrf":
+    case "studio_export_rpf_anim":
+    case "studio_export_vanim_to_zcd":
+    case "studio_export_zcd_from_pose":
+      return {
+        saved: false,
+        filename: "custom_anim.mrf",
+        byteSize: 512,
+        message: "Browser preview: no files written.",
+      };
+    case "studio_stage_addon_mrf":
+      return stage(
+        "anim",
+        "Add-on " + (args.graph?.name || "custom_graph") + ".mrf",
+        "stream/addon/" + (args.graph?.name || "custom_graph") + ".mrf",
+        "MoVE v19 Add-on Compiler (non-replacing)",
+      );
+    case "studio_stage_addon_zcd_from_pose":
+      return stage(
+        "anim",
+        "Add-on " + (args.name || "fk_pose") + ".zcd",
+        "stream/addon/" + (args.name || "fk_pose") + ".zcd",
+        "3D FK Pose Studio (non-replacing add-on)",
+      );
+    case "studio_stage_local_addon_anim":
+      return stage(
+        "anim",
+        "Add-on custom_anim.zcd",
+        "stream/addon/custom_anim.zcd",
+        "Custom Add-on (non-replacing)",
+      );
     case "devbridge_ping":
       return { connected: false };
     default:
