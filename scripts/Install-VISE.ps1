@@ -781,7 +781,7 @@ function Write-StaleViceHookPayloadWarnings {
         $path = Join-Path $TargetDir $rel
         if (-not (Test-RegularPayloadFile $path)) { continue }
         if ($rel -ieq 'mods\Kerosene.asi') {
-            Write-Warn "Stale $rel sits beside VISE's ViceHook.dll and can bypass plugins\Kerosene.asi. Re-run Install-VISE.cmd with -MigrateModsAsi to move it into plugins\ (do not just delete it)."
+            Write-Warn "Stale $rel sits beside VISE's ViceHook.dll and can skip plugins\Kerosene.asi. Re-run Install-VISE.cmd with -MigrateModsAsi to move it into plugins\ (do not just delete it)."
         } elseif ($rel -ieq 'mods\ViceHook.dll') {
             Write-Warn "Stale $rel sits beside VISE's ViceHook.dll and can load instead of the VISE bridge. Re-run Install-VISE.cmd with -MigrateModsAsi to move your mods\*.asi into plugins\ and park it. Move your .asi mods first; deleting only this DLL leaves them half-loaded."
         } else {
