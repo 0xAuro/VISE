@@ -2218,14 +2218,14 @@ bool input_offline_and_invalid_keys()
         CHECK(pad_host.logs.reload_failures == 0 && pad_host.logs.tick_failures == 0);
         CHECK(last_two("p1 false false false false false 0.00 0.00 0.00",
                        "p2 false false false false false 0.00 0.00 0.00"));
-        CHECK(fake_polls() == 4u); // one look at each slot, then no rescan for 500 ms
+        CHECK(fake_polls() == 4u); // one look at each slot, then no rescan for 2s
         CHECK(tick());
         CHECK(fake_polls() == 4u);
 
         // A pad on slot 1 with A held and the left stick pushed right is found on the next
         // rescan. "Just pressed" fires once, in both scripts.
         fake_set(1u, 1, 0x1000u, 0u, 0u, 32767, 0, 0, 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2100));
         CHECK(tick());
         CHECK(last_two("p1 true true true false false 1.00 0.00 0.00",
                        "p2 true true true false false 1.00 0.00 0.00"));

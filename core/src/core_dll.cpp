@@ -12961,19 +12961,17 @@ private:
                                 return true;
                             if (vh_stats.overlay_commands > 0u || vh_stats.active_notifications > 0u)
                                 return true;
-                            // Keep ViceHook's viewport size and raster HUD timestamp fresh (<1s
-                            // fallback threshold) without running ImGui on every idle Present.
-                            const uint32_t resizes = ctx->overlay
-                                ? ctx->overlay->stats().resize_count
-                                : 0u;
-                            const uint64_t now_ms = GetTickCount64();
-                            const uint64_t last_ms =
-                                ctx->last_vh_heartbeat_ms.load(std::memory_order_relaxed);
-                            if (last_ms == 0u || now_ms - last_ms >= 400u ||
-                                resizes != ctx->last_vh_resize_count.load(std::memory_order_relaxed)) {
-                                ctx->last_vh_heartbeat_ms.store(now_ms, std::memory_order_relaxed);
-                                ctx->last_vh_resize_count.store(resizes, std::memory_order_relaxed);
-                                return true;
+                            // Idle ViceHook still needs a current viewport, but that is a client
+                            // rect publish — not an ImGui frame and not the Luau runtime lock.
+                            HWND hwnd = ctx->overlay != nullptr ? ctx->overlay->window() : nullptr;
+                            if (hwnd == nullptr || !IsWindow(hwnd))
+                                hwnd = GetForegroundWindow();
+                            RECT client{};
+                            if (hwnd != nullptr && GetClientRect(hwnd, &client)) {
+                                const float vw = static_cast<float>(client.right - client.left);
+                                const float vh = static_cast<float>(client.bottom - client.top);
+                                if (vw >= 1.0f && vh >= 1.0f)
+                                    vise::core::external_hud_buffer().set_viewport_size(vw, vh);
                             }
                         }
                         return false;

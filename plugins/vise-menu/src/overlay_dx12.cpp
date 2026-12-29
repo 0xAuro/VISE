@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <string>
@@ -138,15 +139,26 @@ public:
     }
 
     // Merges dynamic SDL3 (DualSense/DualShock/Switch) with XInput (Xbox).
-    [[nodiscard]] bool poll_snapshot(std::int64_t now_ms, GamepadSnapshot& out) noexcept {
+    // `menu_open` gates Sony HID enumeration: a closed menu with no HID pad does not scan.
+    [[nodiscard]] bool poll_snapshot(std::int64_t now_ms, GamepadSnapshot& out,
+                                    bool menu_open = true) noexcept {
         out = GamepadSnapshot{};
+        sdl3_.set_hid_discovery(menu_open);
         GamepadSnapshot xi_snap{};
         if (get_state_ != nullptr) {
-            for (DWORD slot = 0; slot < 4u; ++slot) {
+            // Disconnected slots stay dark for 2s (same cooldown as pause_input). The last
+            // live slot is polled every frame so held buttons stay responsive.
+            const DWORD first = has_slot_ ? active_slot_ : 0u;
+            for (DWORD step = 0; step < 4u; ++step) {
+                const DWORD slot = (first + step) & 3u;
+                if (next_slot_probe_ms_[slot] != 0 && now_ms < next_slot_probe_ms_[slot]) {
+                    continue;
+                }
                 XInputStateRaw state{};
                 if (get_state_(slot, &state) == ERROR_SUCCESS) {
                     active_slot_ = slot;
                     has_slot_ = true;
+                    next_slot_probe_ms_[slot] = 0;
                     xi_snap = make_xinput_gamepad_snapshot(
                         state.Gamepad.wButtons,
                         state.Gamepad.bLeftTrigger,
@@ -157,6 +169,8 @@ public:
                         state.Gamepad.sThumbRY);
                     break;
                 }
+                has_slot_ = has_slot_ && slot != active_slot_;
+                next_slot_probe_ms_[slot] = now_ms + 2000;
             }
         }
 
@@ -187,6 +201,7 @@ private:
     XInputSetStateFn set_state_ = nullptr;
     mutable DWORD active_slot_ = 0;
     mutable bool has_slot_ = false;
+    std::array<std::int64_t, 4> next_slot_probe_ms_{};
     bool raw_available_ = false;
     NativeGamepadPoller sdl3_{};
     GamepadBackend active_backend_ = GamepadBackend::None;
@@ -1046,7 +1061,7 @@ void OverlayDx12::render() {
     g_pad = &pad;
 
     GamepadSnapshot pad_snap{};
-    const bool pad_connected = pad.poll_snapshot(now_ms, pad_snap);
+    const bool pad_connected = pad.poll_snapshot(now_ms, pad_snap, ui_->is_open());
     ui_->set_active_gamepad(pad_snap.kind, pad_snap.backend, pad_snap.device_name);
 
     if (fg && cfg.gamepad_enabled && pad_connected) {
