@@ -16,7 +16,7 @@ for %%F in (/install --install -install /uninstall --uninstall -uninstall /help 
     if /I "%~1"=="%%F" set "VISE_NONINTERACTIVE=1"
 )
 if "%~1"=="/?" set "VISE_NONINTERACTIVE=1"
-"%PS_EXE%" -NoProfile -File "%~dp0Install-VISE.ps1" %*
+"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install-VISE.ps1" %*
 set "VISE_EXIT=%ERRORLEVEL%"
 if not "%VISE_EXIT%"=="0" if "%VISE_NONINTERACTIVE%"=="0" (
     echo.

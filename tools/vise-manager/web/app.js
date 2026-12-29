@@ -706,6 +706,15 @@
     }
 
     const gp = pads[0];
+    // Ignore controller input while VISE Manager is unfocused/minimized (e.g. while playing GTA VI).
+    if (document.hidden || !document.hasFocus()) {
+      for (let i = 0; i < gp.buttons.length; i++) {
+        gpState.prevButtons[i] = Boolean(gp.buttons[i] && gp.buttons[i].pressed);
+      }
+      gpState.rafId = requestAnimationFrame(pollGamepads);
+      return;
+    }
+
     const kind = detectControllerKind(gp);
     const pressed = (idx) => Boolean(gp.buttons[idx] && gp.buttons[idx].pressed);
     const justPressed = (idx) => {
