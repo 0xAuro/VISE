@@ -10,5 +10,7 @@ description = "Clip (.zcd), MoVE v19, and pose FK worker for VISE Studio."
 [dependencies]
 vise-studio-api = { path = "../vise-studio-api" }
 vise-rsc8 = { path = "../vise-rsc8" }
+vise-hash = { path = "../vise-hash" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "1"

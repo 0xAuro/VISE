@@ -174,6 +174,14 @@ pub struct AnimExportResultDto {
     pub filename: String,
     pub luau: String,
 }
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimFileExportDto {
+    pub saved: bool,
+    pub path: Option<String>,
+    pub filename: String,
+    pub byte_size: usize,
+}
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FkBoneOverrideDto {
@@ -1535,6 +1543,364 @@ pub fn studio_stage_anim_graph(
 ) -> Result<StagedChangeDto, String> {
     stage_graph(graph, &state)
 }
+fn safe_anim_stem(raw: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for c in raw.trim().chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@') {
+            out.push(c);
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+fn compile_graph_to_mrf_bytes(graph: &AnimGraphDto) -> Result<(String, Vec<u8>), String> {
+    let (g, _warnings) = normalize(graph.clone())?;
+    let spec = vise_clip::MrfCompileSpec {
+        name: g.name.clone(),
+        default_state: g.default_state.clone(),
+        signals: g
+            .signals
+            .iter()
+            .map(|s| vise_clip::MrfCompileSignal {
+                name: s.name.clone(),
+                kind: s.kind.clone(),
+            })
+            .collect(),
+        states: g
+            .states
+            .iter()
+            .map(|s| vise_clip::MrfCompileState {
+                id: s.id.clone(),
+                clip: s.clip.clone(),
+            })
+            .collect(),
+        transitions: g
+            .transitions
+            .iter()
+            .map(|t| vise_clip::MrfCompileTransition {
+                from: t.from.clone(),
+                to: t.to.clone(),
+                event: t.event.clone(),
+                guards: t
+                    .guards
+                    .iter()
+                    .map(|gd| vise_clip::MrfCompileGuard {
+                        signal: gd.signal.clone(),
+                        op: gd.op.clone(),
+                        bool_val: gd.value.as_bool(),
+                        num_val: gd.value.as_f64(),
+                    })
+                    .collect(),
+                blend_time: t.blend_time as f32,
+                exit_time: t.exit_time.map(|v| v as f32),
+            })
+            .collect(),
+    };
+    let bytes = vise_clip::compile_mrf_graph(&spec).map_err(|e| e.to_string())?;
+    // Self-verify compiled MoVE v19 binary before returning.
+    vise_clip::inspect_mrf_details(&bytes, &g.name).map_err(|e| e.to_string())?;
+    let stem = safe_anim_stem(&g.name, "custom_graph");
+    Ok((format!("{stem}.mrf"), bytes))
+}
+#[tauri::command]
+pub fn studio_export_anim_mrf(graph: AnimGraphDto) -> Result<AnimFileExportDto, String> {
+    let (filename, bytes) = compile_graph_to_mrf_bytes(&graph)?;
+    let Some(dest) = crate::commands::save_dialog(
+        "Export Add-on MoVE v19 Graph (.mrf)",
+        &filename,
+        "MoVE v19 Network",
+        "mrf",
+    ) else {
+        return Ok(AnimFileExportDto {
+            saved: false,
+            path: None,
+            filename,
+            byte_size: bytes.len(),
+        });
+    };
+    std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+    Ok(AnimFileExportDto {
+        saved: true,
+        path: Some(dest.display().to_string()),
+        filename,
+        byte_size: bytes.len(),
+    })
+}
+fn stage_addon_mrf(graph: AnimGraphDto, state: &StudioState) -> Result<StagedChangeDto, String> {
+    let (filename, bytes) = compile_graph_to_mrf_bytes(&graph)?;
+    let rel_path = format!("stream/addon/{filename}");
+    static NEXT_MRF_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    v3::stage_push(
+        state,
+        StagedChange {
+            id: format!(
+                "addon-mrf-{}-{}",
+                std::process::id(),
+                NEXT_MRF_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
+            kind: "anim".into(),
+            title: format!("Add-on {filename}"),
+            target: rel_path.clone(),
+            source: "MoVE v19 Add-on Compiler (non-replacing)".into(),
+            size_bytes: bytes.len() as u64,
+            rel_path,
+            bytes,
+            rebuild: None,
+        },
+    )
+}
+#[tauri::command]
+pub fn studio_stage_addon_mrf(
+    graph: AnimGraphDto,
+    state: tauri::State<'_, StudioState>,
+) -> Result<StagedChangeDto, String> {
+    stage_addon_mrf(graph, &state)
+}
+#[tauri::command]
+pub fn studio_export_rpf_anim(
+    archive_chain: Vec<String>,
+    entry_index: usize,
+    ext: String,
+    state: tauri::State<'_, StudioState>,
+) -> Result<AnimFileExportDto, String> {
+    let clean_ext = ext.trim().to_ascii_lowercase();
+    if !matches!(clean_ext.as_str(), "mrf" | "zcd") {
+        return Err("only .mrf and .zcd exports are supported".into());
+    }
+    let (name, bytes) = rpf_bytes(&state, &archive_chain, entry_index, &clean_ext)?;
+    let filter = if clean_ext == "mrf" {
+        "MoVE v19 Network"
+    } else {
+        "Clip Dictionary (.zcd)"
+    };
+    let Some(dest) = crate::commands::save_dialog(
+        &format!("Export {name}"),
+        &name,
+        filter,
+        &clean_ext,
+    ) else {
+        return Ok(AnimFileExportDto {
+            saved: false,
+            path: None,
+            filename: name,
+            byte_size: bytes.len(),
+        });
+    };
+    std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+    Ok(AnimFileExportDto {
+        saved: true,
+        path: Some(dest.display().to_string()),
+        filename: name,
+        byte_size: bytes.len(),
+    })
+}
+#[tauri::command]
+pub fn studio_import_vanim_json(path: String) -> Result<ZcdInspectDto, String> {
+    let p = Path::new(&path);
+    let raw = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+    if raw.len() > MAX_FILE {
+        return Err("animation JSON exceeds 16 MiB".into());
+    }
+    let (dict, bytes) = vise_clip::compile_vanim_json(&raw).map_err(|e| e.to_string())?;
+    let stem = safe_anim_stem(&dict, "custom_anim");
+    zcd_dto(format!("{stem}.zcd"), &bytes)
+}
+#[tauri::command]
+pub fn studio_export_vanim_to_zcd(path: String) -> Result<AnimFileExportDto, String> {
+    let raw = std::fs::read_to_string(Path::new(&path)).map_err(|e| e.to_string())?;
+    if raw.len() > MAX_FILE {
+        return Err("animation JSON exceeds 16 MiB".into());
+    }
+    let (dict, bytes) = vise_clip::compile_vanim_json(&raw).map_err(|e| e.to_string())?;
+    let filename = format!("{}.zcd", safe_anim_stem(&dict, "custom_anim"));
+    let Some(dest) = crate::commands::save_dialog(
+        "Export Add-on Clip Dictionary (.zcd)",
+        &filename,
+        "Clip Dictionary (.zcd)",
+        "zcd",
+    ) else {
+        return Ok(AnimFileExportDto {
+            saved: false,
+            path: None,
+            filename,
+            byte_size: bytes.len(),
+        });
+    };
+    std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+    Ok(AnimFileExportDto {
+        saved: true,
+        path: Some(dest.display().to_string()),
+        filename,
+        byte_size: bytes.len(),
+    })
+}
+fn stage_local_addon_anim(path: &str, state: &StudioState) -> Result<StagedChangeDto, String> {
+    let p = Path::new(path);
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (filename, bytes, source_label) = match ext.as_str() {
+        "json" => {
+            let raw = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+            if raw.len() > MAX_FILE {
+                return Err("animation JSON exceeds 16 MiB".into());
+            }
+            let (dict, zcd) = vise_clip::compile_vanim_json(&raw).map_err(|e| e.to_string())?;
+            vise_clip::inspect_zcd(&zcd, &dict).map_err(|e| e.to_string())?;
+            (
+                format!("{}.zcd", safe_anim_stem(&dict, "custom_anim")),
+                zcd,
+                "Compiled .vanim.json Add-on (non-replacing)".to_string(),
+            )
+        }
+        "zcd" => {
+            let (name, zcd) = local_bytes(path, "zcd")?;
+            vise_clip::inspect_zcd(&zcd, &name).map_err(|e| e.to_string())?;
+            let stem = safe_anim_stem(
+                Path::new(&name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("custom_anim"),
+                "custom_anim",
+            );
+            (
+                format!("{stem}.zcd"),
+                zcd,
+                "Custom .zcd Add-on (non-replacing)".to_string(),
+            )
+        }
+        "mrf" => {
+            let (name, mrf) = local_bytes(path, "mrf")?;
+            vise_clip::inspect_mrf_details(&mrf, &name).map_err(|e| e.to_string())?;
+            let stem = safe_anim_stem(
+                Path::new(&name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("custom_graph"),
+                "custom_graph",
+            );
+            (
+                format!("{stem}.mrf"),
+                mrf,
+                "Custom .mrf Add-on (non-replacing)".to_string(),
+            )
+        }
+        _ => {
+            return Err("expected .zcd, .mrf, or .vanim.json file".into());
+        }
+    };
+    let rel_path = format!("stream/addon/{filename}");
+    static NEXT_LOCAL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    v3::stage_push(
+        state,
+        StagedChange {
+            id: format!(
+                "addon-anim-{}-{}",
+                std::process::id(),
+                NEXT_LOCAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
+            kind: "anim".into(),
+            title: format!("Add-on {filename}"),
+            target: rel_path.clone(),
+            source: source_label,
+            size_bytes: bytes.len() as u64,
+            rel_path,
+            bytes,
+            rebuild: None,
+        },
+    )
+}
+#[tauri::command]
+pub fn studio_stage_local_addon_anim(
+    path: String,
+    state: tauri::State<'_, StudioState>,
+) -> Result<StagedChangeDto, String> {
+    stage_local_addon_anim(&path, &state)
+}
+fn compile_pose_zcd_bytes(
+    name: &str,
+    bones: &[FkBoneOverrideDto],
+) -> Result<(String, Vec<u8>), String> {
+    let stem = safe_anim_stem(name, "custom_pose");
+    let tuple_bones: Vec<(u32, [f32; 3], f32, f32)> = bones
+        .iter()
+        .map(|b| (b.bone_id, b.rot_deg, b.scale, b.weight))
+        .collect();
+    let bytes = vise_clip::compile_fk_pose_zcd(&stem, &stem, &tuple_bones)
+        .map_err(|e| e.to_string())?;
+    vise_clip::inspect_zcd(&bytes, &stem).map_err(|e| e.to_string())?;
+    Ok((format!("{stem}.zcd"), bytes))
+}
+#[tauri::command]
+pub fn studio_export_zcd_from_pose(
+    name: String,
+    bones: Vec<FkBoneOverrideDto>,
+) -> Result<AnimFileExportDto, String> {
+    let (filename, bytes) = compile_pose_zcd_bytes(&name, &bones)?;
+    let Some(dest) = crate::commands::save_dialog(
+        "Export Custom Pose Clip Dictionary (.zcd)",
+        &filename,
+        "Clip Dictionary (.zcd)",
+        "zcd",
+    ) else {
+        return Ok(AnimFileExportDto {
+            saved: false,
+            path: None,
+            filename,
+            byte_size: bytes.len(),
+        });
+    };
+    std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+    Ok(AnimFileExportDto {
+        saved: true,
+        path: Some(dest.display().to_string()),
+        filename,
+        byte_size: bytes.len(),
+    })
+}
+fn stage_addon_zcd_from_pose(
+    name: &str,
+    bones: &[FkBoneOverrideDto],
+    state: &StudioState,
+) -> Result<StagedChangeDto, String> {
+    let (filename, bytes) = compile_pose_zcd_bytes(name, bones)?;
+    let rel_path = format!("stream/addon/{filename}");
+    static NEXT_POSE_ZCD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    v3::stage_push(
+        state,
+        StagedChange {
+            id: format!(
+                "addon-zcd-{}-{}",
+                std::process::id(),
+                NEXT_POSE_ZCD_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
+            kind: "anim".into(),
+            title: format!("Add-on {filename}"),
+            target: rel_path.clone(),
+            source: "3D FK Pose Studio (non-replacing add-on)".into(),
+            size_bytes: bytes.len() as u64,
+            rel_path,
+            bytes,
+            rebuild: None,
+        },
+    )
+}
+#[tauri::command]
+pub fn studio_stage_addon_zcd_from_pose(
+    name: String,
+    bones: Vec<FkBoneOverrideDto>,
+    state: tauri::State<'_, StudioState>,
+) -> Result<StagedChangeDto, String> {
+    stage_addon_zcd_from_pose(&name, &bones, &state)
+}
 fn stage_graph(graph: AnimGraphDto, state: &StudioState) -> Result<StagedChangeDto, String> {
     let export = export_graph(graph)?;
     let rel_path = format!("scripts/{}", export.filename);
@@ -2372,6 +2738,37 @@ mod tests {
         invalid.states.clear();
         assert!(stage_graph(invalid, &state).is_err());
         assert_eq!(state.staged.lock().unwrap().len(), 1);
+    }
+    #[test]
+    fn addon_mrf_and_pose_zcd_stage_non_replacing_without_touching_stock_archives() {
+        let state = StudioState::new();
+        let preset = studio_anim_presets().remove(0);
+        let mrf_dto_staged = stage_addon_mrf(preset.clone(), &state).unwrap();
+        assert_eq!(mrf_dto_staged.target, "stream/addon/wave_salute.mrf");
+        let zcd_dto_staged = stage_addon_zcd_from_pose(
+            "custom@salute",
+            &[FkBoneOverrideDto {
+                bone_id: 40269,
+                rot_deg: [0.0, 45.0, -25.0],
+                scale: 1.0,
+                weight: 1.0,
+            }],
+            &state,
+        )
+        .unwrap();
+        assert_eq!(zcd_dto_staged.target, "stream/addon/custom@salute.zcd");
+        let queue = state.staged.lock().unwrap();
+        assert_eq!(queue.len(), 2);
+        assert!(queue.iter().all(|c| c.rebuild.is_none()));
+        assert_eq!(&queue[0].bytes[..4], b"MoVE");
+        assert_eq!(&queue[1].bytes[..4], b"RSC8");
+        // Verify round-trip back through our own inspectors.
+        let mrf_rt = vise_clip::inspect_mrf_details(&queue[0].bytes, "wave_salute.mrf").unwrap();
+        assert_eq!(mrf_rt.machines.len(), 1);
+        assert_eq!(mrf_rt.machines[0].states.len(), 3);
+        let zcd_rt = vise_clip::inspect_zcd(&queue[1].bytes, "custom@salute.zcd").unwrap();
+        assert_eq!(zcd_rt.clips.len(), 1);
+        assert!(zcd_rt.clips[0].bone_ids.contains(&40269));
     }
     #[test]
     fn real_anim_rpf_index_and_inspect_when_installed() {
