@@ -31,7 +31,8 @@ std::filesystem::path make_root(const char* name) {
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
     std::filesystem::create_directories(root, ec);
-    return root;
+    const auto canon = std::filesystem::weakly_canonical(root, ec);
+    return ec ? root : canon;
 }
 
 void write_file(const std::filesystem::path& path, std::string_view text) {
