@@ -28,6 +28,7 @@ Drop individual RAGE9 streaming files (`.zft`, `.zdr`, `.ztd`, `.zcd`, `.zdd`, `
 | `mods/stream/0x<16 hex digits>.zmt` | Replaces the stock asset with this number, as archive tools list it (`eee9f6b752ffb582.zmt`). For assets whose names contain a slash, such as the phone's layouts (`phone/app_homescreen/controls/app_tile`). The stock asset mounts first and is replaced afterwards, so this only works while the game has not loaded it yet (otherwise the log says `already loaded in memory`). Not for maps and bounds (`.zmap`, `.zbn`), and only for types that are looked up by their 64-bit number. |
 | `mods/stream/<existing_map>.zmap` / `.zbn` | Replaces a stock map or static bounds resource at archive mount. Install the matching RSC8 resource before starting the runner. |
 | `mods/stream/<modpack>/<new_asset>.zdr` | Registers a brand-new add-on streaming asset into its matching RAGE9 streaming module. |
+| `mods/stream/<modpack>/addon/0x<16 hex digits>.<ext>` | Registers a new asset under this number when no stock asset of its type has it, for assets known only by their number (an archive tool's add line). It is registered on the title thread after the archives mounted, not at the first mount as other `addon/` files. Only for types whose streaming module looks assets up by their 64-bit number; others fail with one log line. With a stock asset of that number it is replaced, as above. See [New assets by number](#new-assets-by-number). |
 | `mods/stream/<dict>.zcd` | Clip dictionary (ClipStore `0x43`, RSC8 version 65). Header nibbles are checked before RawStreamer bind. |
 | `mods/stream/<graph>.mrf` | MoVE animgraph (NetworkDefStore `0x40`, raw magic `MoVE`, version 19). RSC8 wrappers are rejected. |
 | `mods/stream/<filter>.zfd` | Frame filter (FrameFilterStore `0x56`, RSC8 version 6). |
@@ -94,6 +95,15 @@ How the ranges reach the title's reads:
 - **Win32 file reads** (`fiDeviceLocal`, and `hustler_game.dll` / `tequila_native.dll` when loaded): their imports of `CreateFileW`, `ReadFile` and `CloseHandle` are led through `vise-vfs`, as `vise-textures` does for those runners. A read-only handle to a ranged file is remembered (only if the file still has the size it had at load), and a read that touches a range gets the range bytes copied over the stock bytes before the call returns, for synchronous and overlapped handles. A `CancelIoEx` naming such an overlapped read still cancels it (when the module imports `CancelIoEx`). Handles that may complete at an I/O completion port are left alone and logged once.
 - A file is recognised by the path the title opens, made absolute with `.` and `..` applied: the full path in the game folder, or any path that ends in `\<file>` (the longest such `file` wins), never one below `mods/` or `packages/`. The first open of each ranged file is logged with the path the title used.
 - Files the title opened (through DirectStorage or Win32) before `vise-vfs` hooked it are not served. The hooks go in when the first range loads, at plugin start.
+
+### New assets by number
+
+`RegisterStreamingFile` registers a loose file under the hash of its file name, which `RawStreamer` gives it (`GetHash64`, vtable `+0x2B8`, RVA `0x01FBF160`, MurmurHash3 of the lowercase stem). For an `addon/0x<16 hex digits>.<ext>` file with no stock asset of that number, `vise-vfs` leads that vtable slot through its own function, which answers the number for this file's handle and calls the original for every other one, and then registers the file. That `RegisterStreamingFile` takes the key through this slot has not been confirmed in the game, so it is checked each time: afterwards the streaming module has to find the new slot under the number, otherwise the file stays registered under its file name and the log says so. The slot is changed only when the first such file is registered, only while it still holds the `1.0.2.1` function, and is put back on shutdown.
+
+```text
+[vise-vfs] [stream:registered_addon] ...\addon\0x0123456789abcdef.zmt (registered add-on under its number: 0x0123456789abcdef rawIdx=42 typeId=80 strIdx=...)
+[vise-vfs] [stream:sync_error] ...\addon\0x0123456789abcdef.zmt (the game registered the file, but not under its number (left registered under its file name) (number 0x0123456789abcdef, typeId=80, strIdx=...))
+```
 
 ## Configuration (`vise-vfs.ini`)
 

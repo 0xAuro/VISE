@@ -633,6 +633,14 @@ public:
     std::vector<PreservedTextureList> preserved_texture_lists{};
     uint32_t next_str_index = 5000u;
     bool fail_next_register = false;
+    // Numbered add-ons: what the modules answer for UsesHash64 (a missing type is not
+    // ready), the keys RawStreamer answers for raw handles, and whether
+    // RegisterStreamingFile names the new slot with that answer as the game is expected to.
+    std::unordered_map<uint32_t, bool> uses_hash64{};
+    std::unordered_map<uint32_t, uint64_t> raw_keys{};
+    std::vector<std::pair<uint32_t, uint64_t>> raw_key_calls{};
+    bool register_names_slot_by_raw_key = true;
+    bool fail_set_raw_key = false;
 
     static uint64_t slot_key(uint32_t type_id, uint32_t hash32) noexcept {
         return (static_cast<uint64_t>(type_id) << 32u) | static_cast<uint64_t>(hash32);
@@ -669,6 +677,29 @@ public:
             return false;
         }
         out_str_index = next_str_index++;
+        if (const auto key = raw_keys.find(handle);
+            register_names_slot_by_raw_key && key != raw_keys.end() && key->second != 0u) {
+            for (const auto& [type, wide] : uses_hash64) {
+                if (wide) {
+                    existing_slots_64[{type, key->second}] = {true, out_str_index & 0xFFFFu, out_str_index, false};
+                }
+            }
+        }
+        return true;
+    }
+
+    bool module_uses_hash64(uint32_t file_type_id, bool& out_uses_hash64) override {
+        const auto it = uses_hash64.find(file_type_id);
+        out_uses_hash64 = it != uses_hash64.end() && it->second;
+        return it != uses_hash64.end();
+    }
+
+    bool set_raw_key(uint32_t raw_handle, uint64_t key) override {
+        raw_key_calls.emplace_back(raw_handle, key);
+        if (fail_set_raw_key) {
+            return false;
+        }
+        raw_keys[raw_handle] = key;
         return true;
     }
 
@@ -1209,16 +1240,111 @@ void test_missing_entry_number() {
     StreamIndex index;
     MockStreamBackend backend;
     StreamRouter router(&index, &backend);
-    constexpr auto path = "F:/mods/stream/addon/0x0000000000000001.zmt";
+    constexpr auto path = "F:/mods/stream/0x0000000000000001.zmt";
     check(index.add_entry(path, "0x0000000000000001", "zmt"), "index missing number");
     index.set_enabled(true);
     backend.raw_files[path] = {42u, {0x50u, 456u, 789u, true, 0x2Fu}};
+    backend.uses_hash64[0x50u] = true;
     check(router.sync_pending(true).failures == 0u &&
               index.snapshot_entries().front().state == StreamEntryState::BoundToRaw,
           "early miss leaves numbered file bound for mount");
     check(router.sync_pending().failures == 1u && backend.registered_handles.empty() &&
+              backend.raw_key_calls.empty() &&
               index.snapshot_entries().front().state == StreamEntryState::Failed,
-          "missing archive number never registers an addon");
+          "missing archive number outside addon/ never registers an addon");
+}
+
+void test_numbered_addons() {
+    using namespace vise_vfs;
+    constexpr uint64_t number = 0x0123456789abcdefULL;
+    constexpr uint32_t type = 0x50u;
+    constexpr uint16_t raw = 42u;
+    constexpr auto path = "F:/mods/stream/pack/addon/0x0123456789abcdef.zmt";
+    struct Case {
+        const char* what;
+        bool known_module;
+        bool wide;
+        bool names_slot_by_key;
+        bool set_key_fails;
+        bool register_fails;
+    };
+    for (const Case c : {Case{"registered under its number", true, true, true, false, false},
+                         Case{"module not ready", false, true, true, false, false},
+                         Case{"32-bit module", true, false, true, false, false},
+                         Case{"key not settable", true, true, true, true, false},
+                         Case{"register fails", true, true, true, false, true},
+                         Case{"slot named otherwise", true, true, false, false, false}}) {
+        StreamIndex index;
+        MockStreamBackend backend;
+        std::vector<std::string> details;
+        StreamRouter router(&index, &backend, [](StreamEventKind, const char*, const char* detail, void* ctx) {
+            static_cast<std::vector<std::string>*>(ctx)->push_back(detail != nullptr ? detail : "");
+        }, &details);
+        check(is_numbered_addon(StreamEntry{path, "0x0123456789abcdef", "zmt"}) &&
+                  !is_numbered_addon(StreamEntry{"F:/mods/stream/0x0123456789abcdef.zmt", "0x0123456789abcdef", "zmt"}) &&
+                  !is_numbered_addon(StreamEntry{"F:/mods/stream/addon/tile.zmt", "tile", "zmt"}),
+              "only addon/0x<16 hex> files are numbered add-ons");
+        check(index.add_entry(path, "0x0123456789abcdef", "zmt"), "index numbered add-on");
+        index.set_enabled(true);
+        backend.raw_files[path] = {raw, {type, 456u, 789u, true, 0x2Fu}};
+        if (c.known_module) {
+            backend.uses_hash64[type] = c.wide;
+        }
+        backend.register_names_slot_by_raw_key = c.names_slot_by_key;
+        backend.fail_set_raw_key = c.set_key_fails;
+        backend.fail_next_register = c.register_fails;
+
+        const auto early = router.sync_pending(true);
+        check(early.addons_registered == 0u && backend.registered_handles.empty() &&
+                  index.snapshot_entries().front().state == StreamEntryState::BoundToRaw &&
+                  !index.lookup_override(type, 0u, number),
+              "numbered add-on waits for the tick sync and stays out of mount lookup");
+
+        const auto sync = router.sync_pending();
+        const auto entry = index.snapshot_entries().front();
+        const std::string why = std::string("numbered add-on: ") + c.what;
+        if (!c.known_module) {
+            check(sync.not_ready == 1u && sync.failures == 0u && backend.registered_handles.empty() &&
+                      entry.state == StreamEntryState::BoundToRaw,
+                  why.c_str());
+            backend.uses_hash64[type] = true;
+            check(router.sync_pending().addons_registered == 1u &&
+                      index.snapshot_entries().front().state == StreamEntryState::RegisteredAddon,
+                  "numbered add-on registers once its module is ready");
+        } else if (!c.wide || c.set_key_fails) {
+            check(sync.failures == 1u && backend.registered_handles.empty() &&
+                      entry.state == StreamEntryState::Failed && !details.empty(),
+                  why.c_str());
+        } else if (c.register_fails || !c.names_slot_by_key) {
+            check(sync.failures == 1u && backend.registered_handles.size() == 1u &&
+                      entry.state == StreamEntryState::Failed &&
+                      backend.raw_keys[raw] == 0u && backend.raw_key_calls.size() == 2u &&
+                      backend.raw_key_calls.back().second == 0u,
+                  why.c_str());
+        } else {
+            check(sync.addons_registered == 1u && sync.failures == 0u &&
+                      backend.registered_handles == std::vector<uint32_t>{raw} &&
+                      backend.raw_keys[raw] == number &&
+                      entry.state == StreamEntryState::RegisteredAddon &&
+                      entry.str_index == backend.existing_slots_64.at({type, number}).str_index,
+                  why.c_str());
+            check(router.sync_pending().addons_registered == 0u && backend.registered_handles.size() == 1u,
+                  "numbered add-on registers once");
+        }
+    }
+
+    // A stock asset with the number is replaced, as outside addon/.
+    StreamIndex index;
+    MockStreamBackend backend;
+    StreamRouter router(&index, &backend);
+    check(index.add_entry(path, "0x0123456789abcdef", "zmt"), "index numbered file in addon/");
+    index.set_enabled(true);
+    backend.raw_files[path] = {raw, {type, 456u, 789u, true, 0x2Fu}};
+    backend.uses_hash64[type] = true;
+    backend.existing_slots_64[{type, number}] = {true, 17u, 900u, false};
+    check(router.sync_pending().late_replacements == 1u && backend.registered_handles.empty() &&
+              backend.raw_key_calls.empty(),
+          "numbered file in addon/ with a stock asset replaces it");
 }
 
 void test_map_and_static_bounds_overrides() {
@@ -4780,6 +4906,7 @@ int main() {
     test_stream_router_scenarios();
     test_numbered_stream_overrides();
     test_missing_entry_number();
+    test_numbered_addons();
     test_map_and_static_bounds_overrides();
     test_addon_map_types_requests();
     test_issue_500_addon_map_types_and_g_drive_routing();

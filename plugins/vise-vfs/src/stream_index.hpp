@@ -1392,6 +1392,13 @@ inline void apply_entry_number(std::string_view stem, StreamAssetMeta& meta) noe
     }
 }
 
+// `addon/0x<16 hex digits>.<ext>` is a new asset known only by its number, such as an
+// archive tool's add line. It is registered under that number instead of its file name.
+[[nodiscard]] inline bool is_numbered_addon(const StreamEntry& entry) noexcept {
+    uint64_t number = 0u;
+    return parse_entry_number_stem(entry.stem, number) && is_early_addon_path(entry.local_utf8_path);
+}
+
 [[nodiscard]] inline bool matches_map_override(const StreamAssetMeta& stock,
                                                const StreamAssetMeta& loose) noexcept {
     // Both stores return true from the streaming module's UsesHash64 slot.
@@ -1575,7 +1582,74 @@ public:
     virtual void preserve_stock_texture_list(uint32_t /*str_index*/,
                                              uint32_t /*stock_handle*/,
                                              void* /*collection*/) {}
+
+    // Whether the streaming module for `file_type_id` looks its assets up by hash64
+    // (module vtable +0xC8). Returns false while the module is not ready.
+    virtual bool module_uses_hash64(uint32_t /*file_type_id*/, bool& out_uses_hash64) {
+        out_uses_hash64 = false;
+        return false;
+    }
+
+    // Makes RawStreamer's GetHash64 answer `key` for `raw_handle`; 0 undoes it.
+    virtual bool set_raw_key(uint32_t /*raw_handle*/, uint64_t /*key*/) { return false; }
 };
+
+inline constexpr const char* kNoStockNumberReason =
+    "no stock asset of this type has this number (a new asset named by its number goes in an addon/ folder)";
+
+enum class NumberedAddonResult : uint8_t {
+    Registered,
+    NotReady,
+    Failed,
+};
+
+// Registers a new asset under `key`. RegisterStreamingFile registers a loose file
+// under the hash RawStreamer gives it, that of its file name, so the file's handle is
+// made to answer `key` first. Whether RegisterStreamingFile asks for the hash there is
+// not confirmed, so afterwards the module has to find the new slot under `key`;
+// otherwise the file is left as it was registered. The callables are the backend's:
+//   uses_hash64(type, bool&) -> bool ready, set_key(raw, key) -> bool,
+//   register_file(raw, uint32_t&) -> bool, find(type, key, uint32_t&, uint32_t&) -> bool.
+template <typename UsesHash64, typename SetKey, typename RegisterFile, typename FindSlot>
+[[nodiscard]] NumberedAddonResult register_numbered_addon(uint32_t file_type_id,
+                                                          uint32_t raw_handle,
+                                                          uint64_t key,
+                                                          uint32_t& out_str_index,
+                                                          const char*& out_reason,
+                                                          UsesHash64&& uses_hash64,
+                                                          SetKey&& set_key,
+                                                          RegisterFile&& register_file,
+                                                          FindSlot&& find) {
+    out_str_index = kInvalidStrIndex;
+    out_reason = nullptr;
+    bool wide = false;
+    if (!uses_hash64(file_type_id, wide)) {
+        return NumberedAddonResult::NotReady;
+    }
+    if (!wide) {
+        out_reason = "this type is looked up by a 32-bit hash, so a 64-bit number cannot name a new asset of it";
+        return NumberedAddonResult::Failed;
+    }
+    if (key == 0u || !set_key(raw_handle, key)) {
+        out_reason = "RawStreamer's GetHash64 could not be made to answer the number";
+        return NumberedAddonResult::Failed;
+    }
+    uint32_t str_index = kInvalidStrIndex;
+    if (!register_file(raw_handle, str_index) || !valid_stream_index(str_index)) {
+        (void)set_key(raw_handle, 0u);
+        out_reason = "RegisterStreamingFile failed for add-on asset";
+        return NumberedAddonResult::Failed;
+    }
+    out_str_index = str_index;
+    uint32_t local_idx = kInvalidLocalSlot;
+    uint32_t found = kInvalidStrIndex;
+    if (!find(file_type_id, key, local_idx, found) || found != str_index) {
+        (void)set_key(raw_handle, 0u);
+        out_reason = "the game registered the file, but not under its number (left registered under its file name)";
+        return NumberedAddonResult::Failed;
+    }
+    return NumberedAddonResult::Registered;
+}
 
 // Portable Layer 2 router executing the exact boot-interception, add-on registration,
 // late-replacement, and IsLoaded safety flow against any `IStreamBackend`.
@@ -1808,11 +1882,41 @@ public:
                 if (early_addons_only) {
                     return false;
                 }
-                index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
-                ++summary.failures;
-                emit_log(StreamEventKind::SyncError, entry.local_utf8_path.c_str(),
-                         "no stock asset of this type has this number");
-                return true;
+                if (!is_early_addon_path(entry.local_utf8_path)) {
+                    index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                    ++summary.failures;
+                    emit_log(StreamEventKind::SyncError, entry.local_utf8_path.c_str(),
+                             kNoStockNumberReason);
+                    return true;
+                }
+                uint32_t new_str_index = kInvalidStrIndex;
+                const char* reason = nullptr;
+                const auto result = register_numbered_addon(
+                    entry.file_type_id, static_cast<uint32_t>(entry.raw_entry_idx), number,
+                    new_str_index, reason,
+                    [&](uint32_t type, bool& wide) { return backend_->module_uses_hash64(type, wide); },
+                    [&](uint32_t raw, uint64_t key) { return backend_->set_raw_key(raw, key); },
+                    [&](uint32_t raw, uint32_t& out) { return backend_->call_register_streaming_file(raw, out); },
+                    [&](uint32_t type, uint64_t key, uint32_t& local, uint32_t& found) {
+                        return backend_->find_existing_slot(type, 0u, key, local, found);
+                    });
+                if (result == NumberedAddonResult::NotReady) {
+                    ++summary.not_ready;
+                    return true;
+                }
+                if (result == NumberedAddonResult::Failed) {
+                    index_->mark_entry_state_if_generation(gen, i, StreamEntryState::Failed);
+                    ++summary.failures;
+                    emit_log(StreamEventKind::SyncError, entry.local_utf8_path.c_str(), reason);
+                    return false;
+                }
+                index_->mark_entry_state_if_generation(
+                    gen, i, StreamEntryState::RegisteredAddon, new_str_index);
+                index_->record_addon_registered();
+                ++summary.addons_registered;
+                emit_log(StreamEventKind::RegisteredAddon, entry.local_utf8_path.c_str(),
+                         "registered brand-new add-on streaming asset under its number");
+                return false;
             }
 
             if (plan.action == StreamSyncAction::RegisterAddon) {
