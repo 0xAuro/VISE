@@ -778,6 +778,15 @@ bool test_read_async_ordering_and_empty_noop()
 
 int main()
 {
+    static_assert([] {
+        bool suspect = false;
+        bool cointosser = false;
+        for (const auto* name : save_blob_native_modules) {
+            suspect |= std::wstring_view(name) == L"suspect_native.dll";
+            cointosser |= std::wstring_view(name) == L"cointosser_native.dll";
+        }
+        return suspect && cointosser;
+    }());
     struct Test {
         const char* name;
         bool (*fn)();

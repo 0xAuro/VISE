@@ -34,6 +34,7 @@ $RUNNER_PATTERNS = @(
     'minixs*.exe',
     'minivi*.exe',
     'darner*.exe',
+    'suspect-native.exe',
     'victory*.exe',
     'oceandrive*.exe',
     'revictory*.exe',
@@ -84,7 +85,7 @@ $RUNNER_PATTERNS = @(
     'jbox.exe',
     'leonida larp city.exe'
 )
-$RUNNER_FOLDER_PATTERNS = @('cnf*', '*darner*', 'app.skuza.vodka', 'cgbj*', 'sandbar*', 'slaktarnvi*', 'whiplash*',
+$RUNNER_FOLDER_PATTERNS = @('cnf*', '*darner*', '*suspect*', 'app.skuza.vodka', 'cgbj*', 'sandbar*', 'slaktarnvi*', 'whiplash*',
     'smoothlarp*', 'darlinglucia*', 'delusion*', 'project*kovak*', 'project*revive*', 'revive*', 'mandy*',
     'hitman-v7*', 'longroad*', 'kilo-nvidia*', 'cool_fox*', 'oldwolf*', 'razda4a*', 'fidelity*', 'anachronic*') +
     @($RUNNER_PATTERNS | ForEach-Object { $_.Substring(0, $_.Length - 4).TrimEnd('*') + '*' })
@@ -508,6 +509,7 @@ function Test-IsNativeRunnerDir {
     if ((Test-LmbNativeMarkers $Dir) -or
         [IO.File]::Exists((Join-Path $Dir 'hustler_game.dll')) -or
         [IO.File]::Exists((Join-Path $Dir 'darner_native.dll')) -or
+        [IO.File]::Exists((Join-Path $Dir 'suspect_native.dll')) -or
         [IO.File]::Exists((Join-Path $Dir 'render.pack'))) {
         return $true
     }
@@ -1622,8 +1624,25 @@ function Test-IsWrapperOnlyLocation {
     return $true
 }
 
+function Get-SuspectNativeRoot {
+    param([string]$Dir)
+    foreach ($candidate in @((Split-Path -Parent $Dir), $Dir, (Join-Path $Dir 'native'))) {
+        if (-not $candidate) { continue }
+        $inner = Join-Path $candidate 'native'
+        if ([IO.File]::Exists((Join-Path $candidate 'suspect-native.exe')) -and
+            ([IO.File]::Exists((Join-Path $inner 'darner_native.dll')) -or
+             [IO.File]::Exists((Join-Path $inner 'suspect_native.dll')))) {
+            return $candidate
+        }
+    }
+}
+
 function Get-PackageRuntime {
     param([string]$Dir)
+    $suspect = Get-SuspectNativeRoot $Dir
+    if ($suspect) {
+        return [PSCustomObject]@{ DirPath = (Join-Path $suspect 'native'); RunnerExes = @('suspect-native.exe') }
+    }
     $root = $Dir
     if ((Split-Path -Leaf $Dir) -in @('bin','native','amd')) { $root = Split-Path -Parent $Dir }
     if (-not $root) { return }
@@ -1995,7 +2014,8 @@ function Resolve-ExplicitTargetPath {
         }
         $outer = if ((Split-Path -Leaf $targetDir) -ieq 'native') { Split-Path -Parent $targetDir } else { $targetDir }
         if ($outer -and [IO.File]::Exists((Join-Path $outer 'native\darner-native.exe')) -and
-            -not [IO.File]::Exists((Join-Path $outer 'darner.exe'))) {
+            -not [IO.File]::Exists((Join-Path $outer 'darner.exe')) -and
+            -not (Get-SuspectNativeRoot $targetDir)) {
             Write-Err "Restore the outer Darner bootstrap before installing VISE."
             return $null
         }

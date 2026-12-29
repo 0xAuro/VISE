@@ -194,6 +194,24 @@ class InstallViseCmdTests(unittest.TestCase):
             self.assertFalse((root / "xinput1_4.dll").exists())
             self.assertEqual(record["runner_exes"], ["darner.exe"])
 
+    def test_suspect_native_nested_runtime(self) -> None:
+        self.make_bundle("1")
+        outer = self.root / "local" / "Suspect" / "native"
+        inner = outer / "native"
+        inner.mkdir(parents=True)
+        for name in ("suspect-native.exe", "native/suspect-native.exe", "native/darner-native.exe"):
+            (outer / name).touch()
+        for dll in ("darner_native.dll", "suspect_native.dll"):
+            (inner / dll).touch()
+            for selected in (outer, inner, inner / "suspect-native.exe"):
+                self.runner = selected
+                self.run_installer("/install")
+                self.assertTrue((inner / "xinput1_4.dll").is_file())
+                self.assertFalse((outer / "xinput1_4.dll").exists())
+                record = json.loads((inner / ".vise-install-manifest.json").read_text())
+                self.assertIn("suspect-native.exe", record["runner_exes"])
+            (inner / dll).unlink()
+
     def test_split_package_runtime_and_setup_tools(self) -> None:
         self.make_bundle("1")
         for name, runtime, files in [

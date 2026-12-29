@@ -45,6 +45,12 @@ namespace vise::core {
 
 using SaveBlobLog = void (*)(bool warn, const char* line);
 
+// Only these service modules may own the runner's replacements. Function targets
+// still undergo the normal executable-owner checks before anything is patched.
+inline constexpr std::array save_blob_native_modules{
+    L"darner_native.dll", L"hustler_game.dll", L"cointosser_native.dll",
+    L"larpsandwich_native.dll", L"tequila_native.dll", L"suspect_native.dll"};
+
 inline constexpr std::size_t save_blob_max_bytes = 4096u;
 inline constexpr std::size_t save_blob_max_names = 16u;
 inline constexpr std::size_t save_blob_max_name = 64u;
