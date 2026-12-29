@@ -231,7 +231,7 @@ try {
     );
     check(
       await evaluate(
-        `['.config-visual','.workbench-panel','.anim-library','.clip-drawer'].flatMap(s=>[...document.querySelectorAll(s)]).filter(n=>n.getClientRects().length).every(n=>n.scrollWidth<=n.clientWidth+1)`,
+        `['.config-visual','.workbench-panel','.anim-library','.clip-drawer','.fk-center','.fk-luau','.fk-bones'].flatMap(s=>[...document.querySelectorAll(s)]).filter(n=>n.getClientRects().length).every(n=>n.scrollWidth<=n.clientWidth+1)`,
       ),
       label + " no inner horizontal scrollbar",
     );
@@ -403,6 +403,18 @@ try {
         ),
         "Named " + category + " catalog",
       );
+      if (category === "weapons") {
+        await evaluate(
+          `document.querySelector('.model-list .model-row').click()`,
+        );
+        await settled();
+        check(
+          await evaluate(
+            `(async()=>{const {previewCalls}=await import('./preview.js');return !!document.querySelector('#gl') && ['studio_inspect_rpf_model','studio_load_rpf_model_vmesh1'].every(command=>previewCalls.some(c=>c.command===command&&c.args.entryIndex===0&&c.args.archiveChain.includes('#12')));})()`,
+          ),
+          "Named weapon click loads the linked archive entry into the 3D viewport",
+        );
+      }
       await change('[aria-label="Catalog source"]', "raw", "change");
       check(
         await evaluate(
@@ -467,6 +479,17 @@ try {
     await click("Game Anims");
     await click("amb_idle_stand.zcd");
     await until(`!document.querySelector('.clip-drawer').hidden`);
+    await evaluate(
+      `window.__clipExports=[];window.__saveBlob=URL.createObjectURL;URL.createObjectURL=b=>{window.__clipExports.push(b);return window.__saveBlob(b);}`,
+    );
+    await click("Export Clip JSON");
+    check(
+      await evaluate(
+        `(async()=>{const d=JSON.parse(await window.__clipExports.at(-1).text());return d.clips.length===3 && d.boneManifest.some(b=>b.boneId===11816&&b.name==='SKEL_Pelvis') && !!d.source.archiveChain;})()`,
+      ),
+      "ZCD JSON exports full clip report and named bone manifest",
+    );
+    await evaluate(`URL.createObjectURL=window.__saveBlob`);
     await click("Use");
     check(
       await evaluate(
@@ -516,12 +539,69 @@ try {
     await click("Presets");
     await click("Import Local .mrf");
     await click("Import Local .zcd");
+    await evaluate(
+      `window.__clipExports=[];URL.createObjectURL=b=>{window.__clipExports.push(b);return window.__saveBlob(b);}`,
+    );
+    await click("Export Clip JSON");
+    check(
+      await evaluate(
+        `(async()=>!!JSON.parse(await window.__clipExports.at(-1).text()).source.path)()`,
+      ),
+      "Local ZCD JSON uses the inspected local report",
+    );
+    await evaluate(`URL.createObjectURL=window.__saveBlob`);
     check(
       await evaluate(
         `(async()=>{const {previewCalls}=await import('./preview.js');return ['studio_inspect_local_mrf','studio_inspect_local_zcd'].every(c=>previewCalls.some(x=>x.command===c&&x.args.path));})()`,
       ),
       "Local MoVE and ZCD imports use native path commands",
     );
+    await click("3D FK Pose Studio");
+    await until(
+      `document.querySelector('.fk-luau').textContent.includes('local bones')`,
+    );
+    await evaluate(
+      `document.querySelector('[data-bone-id="45509"]').click();window.__fkBefore=document.querySelector('.fk-canvas').toDataURL();window.__fkPositions=JSON.parse(document.querySelector('.fk-canvas').dataset.positions)`,
+    );
+    await change('#inspector [aria-label="Pitch"]', "65", "input");
+    await until(
+      `document.querySelector('.fk-luau').textContent.includes('65')`,
+    );
+    check(
+      await evaluate(
+        `(()=>{const c=document.querySelector('.fk-canvas'),p=JSON.parse(c.dataset.positions);return c.dataset.selected==='45509'&&c.toDataURL()!==window.__fkBefore&&JSON.stringify(p[9])!==JSON.stringify(window.__fkPositions[9])&&JSON.stringify(p[12])===JSON.stringify(window.__fkPositions[12]);})()`,
+      ),
+      "FK pitch redraws canvas and moves child forearm while opposite arm stays fixed",
+    );
+    await change('#inspector [aria-label="Yaw"]', "30", "input");
+    await change('#inspector [aria-label="Roll"]', "20", "input");
+    await change('#inspector [aria-label="Scale"]', "1.2", "input");
+    await change('#inspector [aria-label="Weight"]', "0.7", "input");
+    await click("Stage Pose Script");
+    check(
+      await evaluate(
+        `window.__VISE_STUDIO__.state.staged.some(c=>c.kind==='script'&&c.target==='scripts/fk_pose.luau')`,
+      ),
+      "FK Stage Pose Script queues a script",
+    );
+    check(
+      await evaluate(
+        `(async()=>{const {previewCalls}=await import('./preview.js');const b=previewCalls.filter(c=>c.command==='studio_stage_fk_pose').at(-1).args.bones.find(b=>b.boneId===45509);return b.rotDeg.join(',')==='20,65,30'&&b.scale===1.2&&b.weight===.7;})()`,
+      ),
+      "FK stages XYZ Euler values, scale and weight",
+    );
+    await click("Push Live");
+    check(
+      await evaluate(
+        `(async()=>{const {previewCalls}=await import('./preview.js');return previewCalls.some(c=>c.command==='studio_anim_live_sync'&&c.args.action==='eval'&&c.args.payload.code.includes('local bones'));})()`,
+      ),
+      "FK Push Live evaluates generated Luau",
+    );
+    for (const label of ["Wave", "Hands Up", "Salute", "Reset T-Pose"])
+      await click(label);
+    await bounds("FK Pose Studio");
+    await screenshot("v5-fk-pose-" + suffix);
+    await click("State Machine (MoVE v19)");
     await show("archives");
     await evaluate(`document.querySelector('.config-quick').click()`);
     await settled();

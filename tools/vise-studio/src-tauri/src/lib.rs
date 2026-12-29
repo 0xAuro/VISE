@@ -76,6 +76,7 @@ pub fn run() {
             v5_anim::studio_stage_anim_graph,
             v5_anim::studio_anim_live_sync,
             v5_anim::studio_build_fk_pose_luau,
+            v5_anim::studio_stage_fk_pose,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VISE Studio");

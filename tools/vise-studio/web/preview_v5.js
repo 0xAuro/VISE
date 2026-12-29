@@ -597,6 +597,17 @@ export function v5Fixture(command, a, stage, mesh) {
         lua(a.bones) +
         "\nreturn bones"
       );
+    case "studio_stage_fk_pose":
+      if (!/^[a-zA-Z0-9_-]{1,80}$/.test(a.name))
+        throw Error("Invalid pose name");
+      return stage(
+        "script",
+        a.name + ".luau",
+        "scripts/" + a.name + ".luau",
+        "--!strict\n-- Synthetic FK preview\nlocal bones = " +
+          lua(a.bones) +
+          "\nreturn bones",
+      );
     default:
       return undefined;
   }

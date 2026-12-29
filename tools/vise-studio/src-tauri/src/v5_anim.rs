@@ -291,8 +291,7 @@ pub fn studio_index_anim_assets(
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
-            let is_hex_hash =
-                stem.len() == 16 && stem.bytes().all(|b| b.is_ascii_hexdigit());
+            let is_hex_hash = stem.len() == 16 && stem.bytes().all(|b| b.is_ascii_hexdigit());
             (
                 is_hex_hash,
                 std::cmp::Reverse(if a.ext == "mrf" { a.size } else { 0 }),
@@ -1049,6 +1048,49 @@ fn stage_graph(graph: AnimGraphDto, state: &StudioState) -> Result<StagedChangeD
     )
 }
 #[tauri::command]
+pub fn studio_stage_fk_pose(
+    name: String,
+    bones: Vec<FkBoneOverrideDto>,
+    state: tauri::State<'_, StudioState>,
+) -> Result<StagedChangeDto, String> {
+    stage_fk_pose(&name, bones, &state)
+}
+fn stage_fk_pose(
+    name: &str,
+    bones: Vec<FkBoneOverrideDto>,
+    state: &StudioState,
+) -> Result<StagedChangeDto, String> {
+    if name.is_empty()
+        || name.len() > 80
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("Pose name must contain 1–80 letters, digits, underscores or hyphens".into());
+    }
+    let bytes = studio_build_fk_pose_luau(bones)?.into_bytes();
+    let rel_path = format!("scripts/{name}.luau");
+    static NEXT_FK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    v3::stage_push(
+        state,
+        StagedChange {
+            id: format!(
+                "fk-{}-{}",
+                std::process::id(),
+                NEXT_FK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
+            kind: "script".into(),
+            title: format!("{name}.luau"),
+            target: rel_path.clone(),
+            source: "FK Pose Studio".into(),
+            size_bytes: bytes.len() as u64,
+            rel_path,
+            bytes,
+            rebuild: None,
+        },
+    )
+}
+#[tauri::command]
 pub fn studio_build_fk_pose_luau(bones: Vec<FkBoneOverrideDto>) -> Result<String, String> {
     let mut output = String::from("--!strict\n");
     for b in bones {
@@ -1707,6 +1749,35 @@ mod tests {
         assert!(code.contains("board.request_transition"));
         assert!(code.contains("pcall(vise.anim.play"));
         assert!(code.contains("upper_body = true"));
+    }
+    #[test]
+    fn fk_staging_preserves_script_and_rejects_paths_atomically() {
+        let state = StudioState::new();
+        let bones = || {
+            vec![FkBoneOverrideDto {
+                bone_id: 45509,
+                rot_deg: [10.0, 20.0, 30.0],
+                scale: 1.2,
+                weight: 0.7,
+            }]
+        };
+        let dto = stage_fk_pose("wave_pose", bones(), &state).unwrap();
+        let queue = state.staged.lock().unwrap();
+        assert_eq!(dto.kind, "script");
+        assert_eq!(queue[0].rel_path, "scripts/wave_pose.luau");
+        assert_eq!(
+            queue[0].bytes,
+            studio_build_fk_pose_luau(bones()).unwrap().as_bytes()
+        );
+        assert_eq!(dto.size_bytes, queue[0].bytes.len() as u64);
+        drop(queue);
+        for name in ["", "../escape", "a/b", "a\\b", "pose.luau"] {
+            assert!(stage_fk_pose(name, bones(), &state).is_err());
+        }
+        let mut invalid = bones();
+        invalid[0].weight = 2.0;
+        assert!(stage_fk_pose("invalid", invalid, &state).is_err());
+        assert_eq!(state.staged.lock().unwrap().len(), 1);
     }
     #[test]
     fn fk_preserves_rotation_scale_weight_and_rejects_nonfinite() {

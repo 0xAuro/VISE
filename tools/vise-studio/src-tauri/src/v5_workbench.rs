@@ -393,10 +393,141 @@ fn cached_index(state: &StudioState) -> Result<Arc<WorkbenchIndex>, String> {
     #[cfg(test)]
     eprintln!("v5_workbench: linking config entries");
     link_configs(&session, &mut idx)?;
+    link_named_weapon_models(&mut idx);
     let idx = Arc::new(idx);
     cache.game = Some(path);
     cache.index = Some(Arc::clone(&idx));
     Ok(idx)
+}
+// Rank only actual indexed weapon resources. Never manufacture archive addresses.
+fn weapon_match_rank(key: &str, name: &str) -> Option<u8> {
+    let key = key.strip_prefix("weapon_").unwrap_or(key);
+    let bare = name.strip_prefix("w_");
+    let classless = bare.and_then(|s| s.split_once('_')).map(|(_, rest)| rest);
+    let tokens = classless.or(bare).unwrap_or(name);
+    if classless == Some(key) {
+        Some(0)
+    } else if bare == Some(key) {
+        Some(1)
+    } else if name == key {
+        Some(2)
+    } else if tokens.strip_prefix(key).is_some_and(|s| s.starts_with('_')) {
+        Some(3)
+    } else if tokens.strip_suffix(key).is_some_and(|s| s.ends_with('_')) {
+        Some(4)
+    } else if tokens.split('_').any(|s| s == key) {
+        Some(5)
+    } else {
+        None
+    }
+}
+fn weapon_class_matches(c: &CatalogEntry, name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("w_") else {
+        return true;
+    };
+    let prefix = rest.split('_').next().unwrap_or("");
+    if ["at", "ammo"].contains(&prefix) {
+        return false;
+    }
+    if ![
+        "pi", "rv", "smg", "sb", "ar", "tr", "sg", "sr", "mg", "lr", "me", "ex", "kit", "sports",
+    ]
+    .contains(&prefix)
+    {
+        return true;
+    }
+    let classes: &[&str] = match c.class_id {
+        "weap_cat_pistols" => &["pi"],
+        "weap_cat_revolvers" => &["rv"],
+        "weap_cat_smgs" => &["smg", "sb"],
+        "weap_cat_shotguns" => &["sg"],
+        "weap_cat_rifles" => &["ar", "tr"],
+        "weap_cat_snipers" => &["sr"],
+        "weap_cat_heavy" => &["mg", "lr", "pi"],
+        "weap_cat_explosives" => &["ex"],
+        "weap_cat_melee" => &["me"],
+        "weap_cat_tools_sports" => &["kit", "sports", "me"],
+        _ => &[
+            "pi", "rv", "smg", "sb", "ar", "tr", "sg", "sr", "mg", "lr", "me", "ex",
+        ],
+    };
+    classes.contains(&prefix)
+}
+fn link_named_weapon_models(idx: &mut WorkbenchIndex) {
+    for c in WEAPONS {
+        let existing = idx.weapon_models.get(c.model);
+        if existing.is_some_and(|s| {
+            idx.by_stem.contains_key(s)
+                || u64::from_str_radix(s.trim_start_matches("0x"), 16)
+                    .ok()
+                    .is_some_and(|h| idx.by_hash.contains_key(&h))
+        }) {
+            continue;
+        }
+        let display = c.display_name.to_ascii_lowercase();
+        let tokens = display
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        let mut keys = vec![c.model.to_ascii_lowercase(), tokens.concat()];
+        // Common descriptive catalog labels differ from the resource's noun.
+        match tokens.concat().as_str() {
+            "flashgrenade" => keys.push("flashbang".into()),
+            "fraggrenade" => keys.push("grenade".into()),
+            "flashlight" => keys.push("torch".into()),
+            "brassknuckles" => keys.push("knuckle".into()),
+            _ => {}
+        }
+        if let Some(s) = existing {
+            keys.push(s.to_ascii_lowercase());
+        }
+        // Join adjacent display tokens too ("Vom Feuer" -> "vomfeuer").
+        // Never let numeric variant labels match magazine/attachment suffixes.
+        for start in 0..tokens.len() {
+            for end in (start + 1..=tokens.len()).rev() {
+                let key = tokens[start..end].concat();
+                if key.len() >= 3 && key.bytes().any(|b| b.is_ascii_alphabetic()) {
+                    keys.push(key);
+                }
+            }
+        }
+        let candidates = idx
+            .models
+            .iter()
+            .filter(|m| {
+                m.hit.category == "weapons" && matches!(m.hit.ext.as_str(), "zdr" | "zdd" | "zft")
+            })
+            .filter_map(|m| {
+                let name = stem(&m.hit.name);
+                if !weapon_class_matches(c, &name) {
+                    return None;
+                }
+                let rank = keys
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, k)| weapon_match_rank(k, &name).map(|r| (r, i)))
+                    .min()?;
+                // Full weapons precede component resources and then LOD fallbacks.
+                let component = name
+                    .split('_')
+                    .skip(3)
+                    .any(|s| s.bytes().any(|b| b.is_ascii_alphabetic()) && !s.starts_with("lod"));
+                Some((
+                    (crate::v4::is_lod_variant(&m.hit.name), component, rank),
+                    name,
+                ))
+            })
+            .collect::<Vec<_>>();
+        if let Some((score, name)) = candidates.iter().min_by(|a, b| a.0.cmp(&b.0)) {
+            // Two equally plausible base models are not proof of a specific variant.
+            if !candidates
+                .iter()
+                .any(|(other, stem)| other == score && stem != name)
+            {
+                idx.weapon_models.insert(c.model.into(), name.clone());
+            }
+        }
+    }
 }
 fn collect_roots(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     for e in fs::read_dir(path).map_err(|e| e.to_string())? {
@@ -639,9 +770,14 @@ fn link_configs(session: &v3::RpfSession, idx: &mut WorkbenchIndex) -> Result<()
         ]
         .iter()
         .any(|k| n.contains(k));
-        let core_weapon = ["weapons.meta", "weapon_metadata", "weaponcomponents", "weapon_surface"]
-            .iter()
-            .any(|k| n.contains(k));
+        let core_weapon = [
+            "weapons.meta",
+            "weapon_metadata",
+            "weaponcomponents",
+            "weapon_surface",
+        ]
+        .iter()
+        .any(|k| n.contains(k));
         if !core_vehicle && !core_weapon {
             continue;
         }
@@ -668,7 +804,8 @@ fn link_configs(session: &v3::RpfSession, idx: &mut WorkbenchIndex) -> Result<()
             let bytes = archive
                 .read(&session.exe, entry)
                 .map_err(|e| format!("{e:#}"))?;
-            if !n.contains("handling") && !n.contains("vehicles.meta") && !mentions_catalog(&bytes) {
+            if !n.contains("handling") && !n.contains("vehicles.meta") && !mentions_catalog(&bytes)
+            {
                 return Ok(None);
             }
             decode_config_document(&name, &ext, &bytes, entry.virt).map(Some)
@@ -2175,6 +2312,56 @@ pub async fn studio_apply_config_fields(
 mod tests {
     use super::*;
     #[test]
+    fn weapon_matching_uses_boundaries_classes_and_non_lod_resources() {
+        assert_eq!(weapon_match_rank("weapon_pistol", "w_pi_pistol"), Some(0));
+        assert_eq!(
+            weapon_match_rank("carbinerifle", "w_ar_carbinerifle"),
+            Some(0)
+        );
+        assert_eq!(
+            weapon_match_rank("pumpshotgun", "w_sg_pumpshotgun"),
+            Some(0)
+        );
+        assert_eq!(weapon_match_rank("combatpistol", "w_combatpistol"), Some(1));
+        assert_eq!(weapon_match_rank("pistol", "pistol"), Some(2));
+        assert!(weapon_match_rank("pistol", "w_pi_pistol50").is_none());
+        let weapon = WEAPONS
+            .iter()
+            .find(|c| c.display_name == "Duke 1922")
+            .unwrap();
+        assert!(weapon_class_matches(weapon, "w_pi_duke_01"));
+        assert!(!weapon_class_matches(weapon, "w_ar_duke_01"));
+        assert!(!weapon_class_matches(weapon, "w_at_pi_mag_01"));
+        let mut idx = WorkbenchIndex::default();
+        for (i, name) in [
+            "w_ar_duke_01.zdr",
+            "w_pi_duke_01_lod.zdr",
+            "w_pi_duke_01_slide_01.zft",
+            "w_pi_duke_01.zdr",
+        ]
+        .iter()
+        .enumerate()
+        {
+            idx.models.push(ModelRef {
+                hash: 0,
+                hit: v3::IndexedModel {
+                    name: (*name).into(),
+                    ext: name.rsplit('.').next().unwrap().into(),
+                    category: "weapons".into(),
+                    archive_label: "weapons.rpf".into(),
+                    archive_chain: vec!["packs.rpf".into(), "weapons.rpf".into()],
+                    entry_index: i,
+                    size: 1,
+                },
+            });
+        }
+        link_named_weapon_models(&mut idx);
+        assert_eq!(
+            idx.weapon_models.get(weapon.model).map(String::as_str),
+            Some("w_pi_duke_01")
+        );
+    }
+    #[test]
     fn catalog_counts_and_source_identity() {
         assert_eq!(VEHICLES.len(), 329);
         assert_eq!(classes(VEHICLES).len(), 26);
@@ -2571,11 +2758,22 @@ fn verify_real_files(path: &Path) -> Result<String, String> {
         let d = inspect_config(&state, &c.archive_chain, c.entry_index, None)?;
         editable += usize::from(d.editable);
     }
-    let weapons = list_named(&state, "weapons", None, 0, 500)?
-        .items
-        .iter()
-        .filter(|i| i.found_in_game)
-        .count();
+    let weapon_page = list_named(&state, "weapons", None, 0, 500)?;
+    let weapons = weapon_page.items.iter().filter(|i| i.found_in_game).count();
+    assert!(weapons > 0, "No real named weapon models matched");
+    let session = v3::session(&state, path)?;
+    let weapon = weapon_page.items.iter().find(|w| w.found_in_game).unwrap();
+    let (_, entry, bytes, _, name) =
+        v3::read_entry(&session, &weapon.archive_chain, weapon.entry_index.unwrap())?;
+    let drawables = v3::decode_drawables(&bytes, entry.virt)?;
+    let mesh = v3::mesh_from_drawables(&name, &drawables)?;
+    assert!(!mesh.positions.is_empty());
+    eprintln!(
+        "named weapon click payload: {} -> {} ({} vertices)",
+        weapon.display_name,
+        name,
+        mesh.positions.len()
+    );
     let idx = cached_index(&state)?;
     assert!(Arc::ptr_eq(&idx, &cached_index(&state)?));
     let peds = PEDS

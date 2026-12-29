@@ -322,10 +322,12 @@ export function mount(ctx, options = {}) {
       if (category === "all") ctx.state.modelCount = total;
       ctx.updateCounts();
       list.replaceChildren();
-      for (const raw of page.items.filter((m) =>
-        /^(zdr|zdd|zft)$/i.test(
-          m.ext || (m.name || m.entryName).split(".").pop(),
-        ),
+      for (const raw of page.items.filter(
+        (m) =>
+          named ||
+          /^(zdr|zdd|zft)$/i.test(
+            m.ext || (m.name || m.entryName || "").split(".").pop(),
+          ),
       )) {
         const m = { ...raw, name: raw.name || raw.entryName };
         const row = button(
@@ -343,7 +345,7 @@ export function mount(ctx, options = {}) {
             "small",
             "",
             m.displayName
-              ? `${m.model} ? ${m.classLabel}`
+              ? `${m.model} · ${m.classLabel}${m.foundInGame === false ? " · No model found" : ""}`
               : m.archiveLabel || m.category,
           ),
         );
@@ -369,8 +371,9 @@ export function mount(ctx, options = {}) {
         ),
         next,
       );
-      if (!selected && page.items.length)
-        await select(options.model || page.items[0]);
+      const first =
+        options.model || page.items.find((m) => m.foundInGame !== false);
+      if (!selected && first) await select(first);
       if (!page.items.length) {
         list.append(
           el(

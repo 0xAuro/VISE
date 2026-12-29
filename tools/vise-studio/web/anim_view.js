@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT. Native MoVE v19 graph DTOs throughout.
 import { el, button, scope, viewRoot, download, copy } from "./ui.js";
+import { mountPose, pedBones } from "./fk_pose.js";
 export function mount(ctx, options = {}) {
   const root = viewRoot("animations"),
     life = scope(root),
@@ -29,6 +30,37 @@ export function mount(ctx, options = {}) {
   ctx.stage.append(root);
   drawer.hidden = true;
   const inspector = document.querySelector("#inspector");
+  const modes = el("div", "anim-modes"),
+    graphLayout = el("div", "anim-graph-layout"),
+    poseHost = el("section", "fk-studio");
+  graphLayout.append(rail, center);
+  root.append(modes, graphLayout, poseHost);
+  poseHost.hidden = true;
+  let mode = "graph";
+  const pose = mountPose(ctx, poseHost, inspector, life);
+  for (const [id, label] of [
+    ["graph", "State Machine (MoVE v19)"],
+    ["pose", "3D FK Pose Studio"],
+  ]) {
+    const tab = button(label, () => {
+      mode = id;
+      graphLayout.hidden = id !== "graph";
+      poseHost.hidden = id !== "pose";
+      for (const b of modes.children)
+        b.setAttribute("aria-pressed", String(b === tab));
+      if (id === "pose") {
+        sim = false;
+        simulate.textContent = "Simulate";
+        simulate.setAttribute("aria-pressed", "false");
+        pose.activate();
+      } else {
+        inspect();
+        frameGraph();
+      }
+    });
+    tab.setAttribute("aria-pressed", String(id === mode));
+    modes.append(tab);
+  }
   let graph = {
       name: "anim_graph",
       defaultState: "",
@@ -408,7 +440,7 @@ export function mount(ctx, options = {}) {
     return input;
   }
   function inspect() {
-    if (!life.alive) return;
+    if (!life.alive || mode !== "graph") return;
     inspector.hidden = false;
     inspector.replaceChildren(el("div", "eyebrow", "ANIMATION INSPECTOR"));
     if (selection?.kind === "export" && exportResult) {
@@ -835,6 +867,32 @@ export function mount(ctx, options = {}) {
     header.append(
       el("h3", "", `${d.name} · ${d.clipCount} clips`),
       button("Collapse Clips", () => (drawer.hidden = true)),
+      button("Export Clip JSON", () => {
+        const ids = [...new Set(d.clips.flatMap((c) => c.boneIds))].sort(
+          (a, b) => a - b,
+        );
+        const report = {
+          schema: "vise.zcd-report.v1",
+          ...d,
+          source: a.path
+            ? { path: a.path }
+            : { archiveChain: a.archiveChain, entryIndex: a.entryIndex },
+          boneManifest: ids.map((id) => {
+            const b = pedBones.find((b) => b[1] === id);
+            return {
+              boneId: id,
+              name: b?.[0] ?? null,
+              parentId: b && b[2] >= 0 ? pedBones[b[2]][1] : null,
+            };
+          }),
+          note: "Clip metadata and bone manifest; sampled keyframe transforms are not decoded.",
+        };
+        download(
+          JSON.stringify(report, null, 2),
+          d.name.replace(/\.zcd$/i, "") + ".json",
+          "application/json",
+        );
+      }),
     );
     drawer.append(header);
     for (const clip of d.clips) {

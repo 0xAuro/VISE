@@ -2258,6 +2258,92 @@ kbd {
   display: flex;
   flex-direction: column;
 }
+.animations {
+  flex-direction: column;
+}
+.anim-modes {
+  display: flex;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+.anim-modes [aria-pressed="true"] {
+  color: #58e5ee;
+  border-color: #fa55bd;
+  background: #29162e;
+}
+.anim-graph-layout,
+.fk-studio {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.anim-graph-layout[hidden],
+.fk-studio[hidden] {
+  display: none;
+}
+.fk-bones {
+  flex: 0 0 220px;
+  padding: 12px;
+  border-right: 1px solid var(--line);
+}
+.fk-bones .model-row {
+  width: 100%;
+  font-size: 11px;
+}
+.fk-bones small {
+  display: block;
+}
+.fk-center {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.fk-surface {
+  flex: 1;
+  min-height: 160px;
+  position: relative;
+  overflow: hidden;
+}
+.fk-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+  cursor: grab;
+}
+.fk-center > .muted {
+  padding: 4px 12px;
+  margin: 0;
+  font-size: 11px;
+}
+.fk-luau {
+  flex: 0 1 140px;
+  min-height: 60px;
+  margin: 0;
+  overflow: auto;
+}
+.fk-center .anim-toolbar input {
+  width: 115px;
+  min-width: 0;
+}
+.anim-field.fk-field {
+  grid-template-columns: 44px minmax(0, 1fr) 38px;
+  gap: 8px;
+}
+.fk-field input {
+  accent-color: #fa55bd;
+}
+.fk-field output {
+  color: #58e5ee;
+  text-align: right;
+  font-size: 12px;
+}
 .anim-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -2403,7 +2489,8 @@ kbd {
   width: auto;
   justify-self: end;
 }
-.luau-preview {
+.luau-preview,
+.fk-luau {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font: 11px/1.7 var(--font-mono);
