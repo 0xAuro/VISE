@@ -139,8 +139,9 @@ void DirectoryWatch::ensure_change_handle_before_scan() noexcept
     if (change_handle_ != nullptr || directory_.empty())
         return;
     const DWORD attrs = ::GetFileAttributesW(directory_.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u ||
-        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+    // The configured root may be a symlink or junction (#605). Watch its target
+    // just as scan_directory does; linked child scripts are still rejected there.
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
         return;
     }
     constexpr DWORD kFilter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
