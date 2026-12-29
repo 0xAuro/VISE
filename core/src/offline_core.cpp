@@ -918,12 +918,14 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
         }
         return true;
     };
+    const bool force_bundled = (desc.flags & VISE_PAUSE_ENTRY_FLAG_BUNDLED) != 0u;
     const bool owner_has_top_level = std::any_of(
         pause_slots_.begin(), pause_slots_.end(),
         [&owner](const PauseSlot& slot) noexcept {
             return slot.owner == &owner && slot.top_level;
         });
-    const bool legacy_top_level = !owner_has_top_level && is_legacy_top_level_plugin(owner);
+    const bool legacy_top_level =
+        !force_bundled && !owner_has_top_level && is_legacy_top_level_plugin(owner);
     const bool bundled = pause_backend_.plugins_ready &&
                          (desc.flags & VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL) == 0u &&
                          !legacy_top_level;
@@ -933,7 +935,7 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
         const auto direct_count = static_cast<std::size_t>(
             std::count_if(pause_slots_.begin(), pause_slots_.end(),
                           [](const PauseSlot& slot) { return slot.owner && slot.direct; }));
-        if (direct_count < pause_backend_.direct_rows && pause_backend_.add_row_ex) {
+        if (!force_bundled && direct_count < pause_backend_.direct_rows && pause_backend_.add_row_ex) {
             // No free native row is not an error here: the entry goes to the list.
             direct = pause_backend_.add_row_ex(pause_backend_.user, label, icon_kind, icon_index,
                          has_icon ? desc.icon_key : 0u, &row_id) == VISE_OK && row_id != 0u;
@@ -2775,8 +2777,12 @@ vise_status_t VISE_CALL Core::Plugin::register_pause_entry(
         *out = {};
     if (!ctx || !desc || !out)
         return VISE_ERR_INVALID_ARG;
+    constexpr uint32_t allowed_flags =
+        static_cast<uint32_t>(VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL) |
+        static_cast<uint32_t>(VISE_PAUSE_ENTRY_FLAG_BUNDLED);
     if (desc->size < VISE_PAUSE_ENTRY_DESC_V15_SIZE ||
-        (desc->flags & ~static_cast<uint32_t>(VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL)) != 0u ||
+        (desc->flags & ~allowed_flags) != 0u ||
+        (desc->flags & allowed_flags) == allowed_flags ||
         !desc->on_select || !valid_pause_label(desc->label))
         return VISE_ERR_INVALID_ARG;
     if (desc->size >= VISE_PAUSE_ENTRY_DESC_ICON_SIZE) {
