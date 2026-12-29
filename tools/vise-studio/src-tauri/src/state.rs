@@ -61,6 +61,7 @@ pub struct StudioState {
     pub model_index: Mutex<Option<Vec<IndexedModel>>>,
     pub staged: Mutex<Vec<StagedChange>>,
     pub model_textures: Mutex<crate::v4::TextureIndex>,
+    pub workbench: Mutex<crate::v5_workbench::WorkbenchCache>,
 }
 
 impl StudioState {
@@ -94,6 +95,7 @@ impl StudioState {
             model_index: Mutex::new(None),
             staged: Mutex::new(Vec::new()),
             model_textures: Mutex::new(crate::v4::TextureIndex::default()),
+            workbench: Mutex::new(crate::v5_workbench::WorkbenchCache::default()),
         }
     }
 }
