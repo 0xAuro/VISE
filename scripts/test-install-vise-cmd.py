@@ -2000,7 +2000,7 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(self.read("mods/ViceHook.dll"), "stale mods hook")
         self.assertEqual(self.read("bin/ViceHook.dll"), "stale bin hook")
         self.assertIn(
-            r"Stale mods\Kerosene.asi sits beside VISE's ViceHook.dll and can bypass plugins\Kerosene.asi.",
+            r"Stale mods\Kerosene.asi sits beside VISE's ViceHook.dll and can skip plugins\Kerosene.asi.",
             output,
         )
         self.assertIn(
