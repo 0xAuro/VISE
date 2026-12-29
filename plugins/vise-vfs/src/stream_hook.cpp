@@ -1,4 +1,5 @@
 #include "stream_hook.hpp"
+#include "stream_prologue.hpp"
 #include "../../scarlett_image.hpp"
 #include "../../vise-textures/src/residency.hpp"
 
@@ -1291,10 +1292,16 @@ StreamHookInstallResult StreamHook::install(uintptr_t base,
     // Verify exact 16-byte position-independent prologue at RVA 0x0258E220
     const uintptr_t target_addr = base + kRvaRegisterStreamingFile;
     std::array<uint8_t, 16u> observed_prologue{};
-    if (!vise::scarlett::executable_code_at(target_addr) ||
-        !safe_read_bytes(target_addr, observed_prologue.data(), observed_prologue.size()) ||
-        observed_prologue != kExpectedRegisterPrologue) {
-        set_detail_msg(out_detail, "strPackfileManager::RegisterStreamingFile prologue mismatch at RVA 0x0258E220");
+    const bool read_prologue = vise::scarlett::executable_code_at(target_addr) &&
+        safe_read_bytes(target_addr, observed_prologue.data(), observed_prologue.size());
+    if (!read_prologue || observed_prologue != kExpectedRegisterPrologue) {
+        try {
+            const auto detail = stream_prologue_mismatch(read_prologue
+                ? std::span<const uint8_t>(observed_prologue) : std::span<const uint8_t>{});
+            set_detail_msg(out_detail, detail.c_str());
+        } catch (...) {
+            set_detail_msg(out_detail, "strPackfileManager::RegisterStreamingFile prologue mismatch at RVA 0x0258E220");
+        }
         return StreamHookInstallResult::PrologueMismatch;
     }
 

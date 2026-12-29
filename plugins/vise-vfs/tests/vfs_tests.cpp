@@ -1,4 +1,5 @@
 #include "attach_retry.hpp"
+#include "stream_prologue.hpp"
 #include "phase2_probe.hpp"
 #include "provider_session.hpp"
 #include "readable_regions.hpp"
@@ -4886,6 +4887,13 @@ void test_current_process_module_enum() {
 } // namespace
 
 int main() {
+    {
+        const std::array<std::uint8_t, 4> bytes{0x00, 0x48, 0xAF, 0xFF};
+        check(vise_vfs::stream_prologue_mismatch(bytes).ends_with("observed=00 48 AF FF"),
+              "mismatch diagnostics preserve exact bytes");
+        check(vise_vfs::stream_prologue_mismatch({}).ends_with("observed=unreadable"),
+              "unreadable code is not reported as zero bytes");
+    }
     test_phase2_probe();
     test_provider_session();
     test_path_normalization();
