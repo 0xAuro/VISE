@@ -979,7 +979,7 @@ bool unit_storage_and_input()
             return gp == &s_mock && s_mock.connected;
         };
 
-        // Host-initialized SDL3 (LarpCity / Vodka pattern): never calls Init/Quit/Update.
+        // Host-initialized SDL3: poll state without taking subsystem ownership.
         set_sdl3_test_api(&mock_api);
         request_pad_polling();
         CHECK(current_pad_state().connected);
@@ -995,7 +995,25 @@ bool unit_storage_and_input()
         CHECK(current_pad_state().axes[pad_axis_ly] == 1.0f);
         CHECK(current_pad_state().axes[pad_axis_ry] == -1.0f);
         CHECK(s_mock.init_calls == 0);
-        CHECK(s_mock.update_calls == 0);
+        CHECK(s_mock.update_calls >= 1);
+
+        // A host can initialize SDL without pumping its gamepad events (#589).
+        // Publish a pending Steam Controller sample only when SDL is updated.
+        s_mock.name = "Steam Controller";
+        s_mock.axes = {};
+        mock_api.update_gamepads = []() {
+            ++s_mock.update_calls;
+            s_mock.axes = {0, 0, 32767, -32768, 0, 0};
+        };
+        shutdown_pad_backend();
+        set_sdl3_test_api(&mock_api);
+        request_pad_polling();
+        CHECK(current_pad_name() == "Steam Controller");
+        CHECK(current_pad_state().axes[resolve_pad_axis("RX")] == 1.0f);
+        CHECK(current_pad_state().axes[resolve_pad_axis("RY")] == 1.0f);
+        CHECK(current_pad_state().axes[resolve_pad_axis("RIGHT_X")] == 1.0f);
+        CHECK(current_pad_state().axes[resolve_pad_axis("RIGHT_Y")] == 1.0f);
+        CHECK(s_mock.init_calls == 0);
 
         shutdown_pad_backend();
         CHECK(s_mock.quit_calls == 0);
@@ -2350,7 +2368,7 @@ bool input_offline_and_invalid_keys()
         // The plugin just borrowed the runner's SDL_Gamepad handle.
         CHECK(sdl_inits() == 0u);
         CHECK(sdl_quits() == 0u);
-        CHECK(sdl_updates() == 0u);
+        CHECK(sdl_updates() >= 1u);
         CHECK(sdl_opens() == 0 && sdl_open_calls() == 0u);
     }
 #endif

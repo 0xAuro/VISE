@@ -419,6 +419,7 @@ bool resolve_sdl3_exports(Sdl3Runtime& rt) noexcept
         resolve_win_proc(mod, "SDL_GetGamepadAxis", resolved.get_gamepad_axis) &&
         resolve_win_proc(mod, "SDL_free", resolved.sdl_free);
     (void)resolve_win_proc(mod, "SDL_GamepadConnected", resolved.gamepad_connected);
+    (void)resolve_win_proc(mod, "SDL_UpdateGamepads", resolved.update_gamepads);
     if (!ok)
         return false;
 
@@ -626,9 +627,9 @@ bool poll_sdl3(PadState& out_state, bool& out_is_virtual) noexcept
     if (!ensure_sdl3_gamepad_subsystem(rt))
         return false;
 
-    // Only pump SDL_UpdateGamepads when we initialized SDL_INIT_GAMEPAD ourselves.
-    // Host runners like LarpCity and Vodka pump SDL3 in-process and must not be disturbed.
-    if (rt.owned_sdl_init && rt.api.update_gamepads != nullptr) {
+    // Initialization ownership does not imply that the host pumps gamepad events.
+    // SDL_UpdateGamepads is thread-safe and leaves the host's event queue intact.
+    if (rt.api.update_gamepads != nullptr) {
         rt.api.update_gamepads();
     }
 
