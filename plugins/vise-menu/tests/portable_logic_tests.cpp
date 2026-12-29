@@ -1,3 +1,4 @@
+#include "../src/composition_commit.hpp"
 #include "../../scarlett_image.hpp"
 #include "addon_index.hpp"
 #include "hid_gamepad.hpp"
@@ -6641,7 +6642,20 @@ void test_npc_spawner_zh_cn_i18n() {
 
 } // namespace
 
+bool test_composition_resource_bound()
+{
+    struct Compositor {
+        int pending = 0, peak = 0;
+        long Commit() noexcept { ++pending; if (pending > peak) peak = pending; return 0; }
+        long WaitForCommitCompletion() noexcept { pending = 0; return 0; }
+    } device;
+    for (int frame = 0; frame < 100000; ++frame)
+        if (vise_menu::commit_composition_frame(&device) < 0) return false;
+    return device.pending == 0 && device.peak == 1;
+}
+
 int main() {
+    if (!test_composition_resource_bound()) return 1;
     test_scarlett_image_cache();
     test_core_attribute_writes_and_restore();
     {

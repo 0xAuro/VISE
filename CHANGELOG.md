@@ -18,6 +18,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **External overlay memory growth (#585):** flushes surface copies and waits for each DirectComposition commit before submitting the next frame, bounding outstanding compositor transactions.
+- **Custom phone tiles (#590, #600):** prevents reminder-list clears from redirecting the app grid, while retaining the alternate grid layout.
+- **External HUD pictures (#601):** renders `vise.ui.draw_image` and `draw_game_atlas` through D3D11 with bounded texture caches, UVs, tint and clipping.
+- **Phone state after loading a save (#581):** invalidates stale Home, focus, overlay claims and navigation holds at every story-read boundary and new-game reset; registered apps remain available for the next phone open.
+
 - **Linked scripts folder (`plugins/luau/`, #558):** a `scripts` folder that is itself a symlink or junction now loads, including `require()` and script storage, so several runners can share one folder. Links inside the folder are still rejected.
 - **Black mid-distance models from replaced drawable dictionaries (`plugins/vise-vfs/`, #588):** mount intercept and late rebind keep the archive external texture list (`0x97C27D974803FFEC`) for `.zdr`, `.zft`, and `.zdd`. Loose `.zdd` LOD bundles such as `*_slod_children.zdd` stay textured farther from the camera.
 - **Story saves when the title jumps land in `tequila_native.dll` (`core/src/core_dll.cpp`, #580):** treats `tequila_native.dll` as a save-function owner, the same way as the other service DLLs, so the nine title jumps that land inside that DLL install the story blob (#508 follow-up).

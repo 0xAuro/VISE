@@ -1,3 +1,4 @@
+#include "composition_commit.hpp"
 #include "external_hud_images_dx11.hpp"
 #include "overlay_d3d11.hpp"
 
@@ -1744,10 +1745,15 @@ struct D3D11State {
                 destination.Get(), subresource, static_cast<UINT>(offset.x),
                 static_cast<UINT>(offset.y), 0u, render_texture.Get(), 0u, &frame);
         }
+        // Submit the copy before handing the surface to DWM. Drop borrowed
+        // texture/surface references before waiting for transaction retirement.
+        composition_context->Flush();
+        destination.Reset();
+        surface.Reset();
         const HRESULT end_hr = dcomp_surface->EndDraw();
         if (FAILED(hr))
             return hr;
-        return FAILED(end_hr) ? end_hr : dcomp_device->Commit();
+        return FAILED(end_hr) ? end_hr : commit_composition_frame(dcomp_device);
     }
 
     HRESULT present() {
