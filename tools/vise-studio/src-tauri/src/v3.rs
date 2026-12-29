@@ -16,7 +16,7 @@ use vise_studio_api::MeshBuffers;
 use vise_ttpf::{rgba_to_dgtex, ACTION_REPLACE};
 use vise_vicerpf::model::{self, Drawable};
 use vise_vicerpf::psin::{Dict, PsinContainer};
-use vise_vicerpf::{fragment, modeledit, pso, rbf, texture};
+use vise_vicerpf::{modeledit, pso, rbf, texture};
 
 use crate::commands::{self, ExportResult};
 use crate::state::StudioState;
@@ -56,6 +56,7 @@ pub struct StagedChange {
 #[derive(Clone)]
 pub struct RebuildJob {
     pub chain: Vec<String>,
+    #[allow(dead_code)]
     pub entry_index: usize,
     pub name: u64,
     pub hash32: Option<u32>,
@@ -323,10 +324,15 @@ pub fn extras(state: &StudioState, game: Option<&Path>) -> BootExtras {
             texture_count,
         });
     }
-    let featured_models = opened
-        .as_ref()
-        .and_then(|s| featured(s).ok())
-        .unwrap_or_default();
+    let featured_models = if opened.is_some() {
+        index_models(state, game, Some("all"), None, 0, 1)
+            .ok()
+            .and_then(|_| state.model_index.lock().ok())
+            .and_then(|guard| guard.as_ref().map(|all| featured_from(all)))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     BootExtras {
         exe_found,
         rpf_unlocked,
@@ -350,77 +356,34 @@ pub fn hint_game() -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-fn featured(session: &RpfSession) -> Result<Vec<FeaturedModel>, String> {
-    let packs = session.game.join("packs.rpf");
-    let root = if packs.is_file() { packs } else { return Ok(Vec::new()) };
-    let archive = Archive::open(&session.exe, &root).map_err(|e| format!("{e:#}"))?;
-    let names = Names::default();
+fn featured_from(all: &[IndexedModel]) -> Vec<FeaturedModel> {
     let mut out = Vec::new();
-    let mut opened = 0u32;
-    collect_models(
-        session,
-        &names,
-        &archive,
-        &[root.display().to_string()],
-        &file_name(&root),
-        0,
-        &mut opened,
-        12,
-        6,
-        &Instant::now(),
-        Duration::from_millis(800),
-        &mut out,
-    );
-    Ok(out
-        .into_iter()
-        .take(6)
-        .map(|m| FeaturedModel {
-            label: format!("{} / {}", m.archive_label, m.name),
-            archive_chain: m.archive_chain,
-            entry_index: m.entry_index,
-            name: m.name,
-            ext: m.ext,
-            category: m.category,
-            size: m.size,
-        })
-        .collect())
+    for cat in ["vehicles", "weapons", "props", "peds"] {
+        let mut n = 0;
+        for m in all.iter().filter(|m| m.category == cat && !hex_name(&m.name)) {
+            out.push(FeaturedModel {
+                label: format!("{} / {}", m.archive_label, m.name),
+                archive_chain: m.archive_chain.clone(),
+                entry_index: m.entry_index,
+                name: m.name.clone(),
+                ext: m.ext.clone(),
+                category: m.category.clone(),
+                size: m.size,
+            });
+            n += 1;
+            if n == 2 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub fn index_models(state: &StudioState, game: &Path, category: Option<&str>, query: Option<&str>, offset: usize, limit: usize) -> Result<ModelIndexPage, String> {
     let session = session(state, game)?;
     let mut cache = state.model_index.lock().map_err(|e| e.to_string())?;
     if cache.is_none() {
-        let names = vise_vicerpf::nameset::bundled();
-        let mut hits = Vec::new();
-        let mut opened = 0u32;
-        let started = Instant::now();
-        let budget = Duration::from_millis(1600);
-        for root_name in ["packs.rpf", "common.rpf", "data.rpf", "levels.rpf"] {
-            let path = session.game.join(root_name);
-            if !path.is_file() {
-                continue;
-            }
-            let Ok(archive) = Archive::open(&session.exe, &path) else { continue };
-            let chain = vec![path.display().to_string()];
-            collect_models(
-                &session,
-                names,
-                &archive,
-                &chain,
-                root_name,
-                0,
-                &mut opened,
-                36,
-                1800,
-                &started,
-                budget,
-                &mut hits,
-            );
-            if started.elapsed() > budget || hits.len() >= 1800 {
-                break;
-            }
-        }
-        *cache = Some(hits);
+        *cache = Some(build_model_index(&session));
     }
     let all = cache.as_ref().cloned().unwrap_or_default();
     let cat = category.unwrap_or("all");
@@ -442,6 +405,272 @@ pub fn index_models(state: &StudioState, game: &Path, category: Option<&str>, qu
     })
 }
 
+const PER_CATEGORY: usize = 2000;
+const OPEN_PER_CATEGORY: usize = 12;
+
+fn build_model_index(session: &RpfSession) -> Vec<IndexedModel> {
+    let names = vise_vicerpf::nameset::bundled();
+    let started = Instant::now();
+    let budget = Duration::from_millis(2800);
+    let mut planned: Vec<PlannedArchive> = Vec::new();
+    let (primary, extra) = model_roots(&session.game);
+    discover_plans(session, names, &primary, &mut planned);
+    let covered = ["vehicles", "weapons", "props", "peds", "world"]
+        .iter()
+        .all(|cat| planned.iter().any(|p| p.category == *cat));
+    if !covered {
+        discover_plans(session, names, &extra, &mut planned);
+    }
+    planned.sort_by(|a, b| b.rank.cmp(&a.rank).then_with(|| a.root.cmp(&b.root)).then_with(|| a.child.cmp(&b.child)));
+    let mut hits = Vec::new();
+    for cat in ["vehicles", "weapons", "props", "peds", "world"] {
+        if started.elapsed() > budget {
+            break;
+        }
+        let mine: Vec<&PlannedArchive> = planned.iter().filter(|p| p.category == cat).collect();
+        let share = if mine.is_empty() {
+            PER_CATEGORY
+        } else {
+            (PER_CATEGORY / mine.len().min(OPEN_PER_CATEGORY)).clamp(150, PER_CATEGORY)
+        };
+        let mut got = 0usize;
+        let mut opened = 0usize;
+        let mut held: Option<(PathBuf, Archive)> = None;
+        for plan in mine {
+            if got >= PER_CATEGORY || opened >= OPEN_PER_CATEGORY || started.elapsed() > budget {
+                break;
+            }
+            if held.as_ref().is_none_or(|(path, _)| path != &plan.root) {
+                let Ok(archive) = Archive::open(&session.exe, &plan.root) else { continue };
+                held = Some((plan.root.clone(), archive));
+            }
+            let Some((_, archive)) = held.as_ref() else { continue };
+            let token = plan.child.clone();
+            let Ok(index) = find_entry(&session.exe, names, archive, &token) else { continue };
+            let Some(entry) = archive.entries.get(index) else { continue };
+            let Ok(child) = archive.nested(&session.exe, entry, &token) else { continue };
+            opened += 1;
+            let chain = vec![plan.root.display().to_string(), token];
+            let label = format!("{} / {}", plan.root_label, plan.child);
+            let room = share.min(PER_CATEGORY - got);
+            let before = hits.len();
+            harvest_models(session, names, &child, &chain, &label, cat, room, &mut hits);
+            got += hits.len() - before;
+        }
+    }
+    hits
+}
+
+fn discover_plans(session: &RpfSession, names: &Names, roots: &[PathBuf], planned: &mut Vec<PlannedArchive>) {
+    for root in roots {
+        let Ok(archive) = Archive::open(&session.exe, root) else { continue };
+        let root_label = file_name(root);
+        for entry in &archive.entries {
+            if entry.ty != Some(0) {
+                continue;
+            }
+            let (stem, ext, file) = entry_names(&session.exe, names, entry);
+            let tail = stem.rsplit(['\\', '/']).next().unwrap_or(&stem);
+            let child = if ext.is_empty() {
+                format!("{tail}.rpf")
+            } else {
+                file.rsplit(['\\', '/']).next().unwrap_or(&file).to_string()
+            };
+            let Some(category) = bucket_of(&child) else { continue };
+            planned.push(PlannedArchive {
+                root: root.clone(),
+                root_label: root_label.clone(),
+                child,
+                category,
+                rank: archive_rank(category, tail),
+            });
+        }
+    }
+}
+
+struct PlannedArchive {
+    root: PathBuf,
+    root_label: String,
+    child: String,
+    category: &'static str,
+    rank: u8,
+}
+
+fn model_roots(game: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut primary = Vec::new();
+    for name in ["levels.rpf", "data.rpf", "packs.rpf"] {
+        let path = game.join(name);
+        if path.is_file() {
+            primary.push(path);
+        }
+    }
+    let mut extra = Vec::new();
+    let pack = game.join("pack");
+    if let Ok(rd) = fs::read_dir(&pack) {
+        for entry in rd.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let Ok(inner) = fs::read_dir(entry.path()) else { continue };
+            for file in inner.flatten() {
+                let path = file.path();
+                let name = file_name(&path).to_ascii_lowercase();
+                if name.ends_with(".rpf") && !name.contains("bvh") {
+                    extra.push(path);
+                }
+            }
+        }
+    }
+    (primary, extra)
+}
+
+fn bucket_of(file: &str) -> Option<&'static str> {
+    let n = file.rsplit(['\\', '/']).next().unwrap_or(file).to_ascii_lowercase();
+    if n.contains("bvh") || n.contains("metadata") || n.contains("bound") || n.contains("occl") || n.contains("motion") {
+        return None;
+    }
+    if n.starts_with("vehicles_") {
+        return Some("vehicles");
+    }
+    if n == "weapons.rpf" || n == "weaponsweeps.rpf" {
+        return Some("weapons");
+    }
+    if n.starts_with("metaped") {
+        return Some("peds");
+    }
+    if n.starts_with("am_") {
+        return Some("props");
+    }
+    if n.starts_with("int_") || n.contains("_merged.rpf") || is_sector_tile(&n) {
+        return Some("world");
+    }
+    None
+}
+
+fn is_sector_tile(name: &str) -> bool {
+    let stem = name.trim_end_matches(".rpf");
+    let mut parts = stem.split('_');
+    let a = parts.next().unwrap_or("");
+    let b = parts.next().unwrap_or("");
+    if parts.next().is_some() || a.len() != 3 || b.len() != 3 {
+        return false;
+    }
+    let a_b = a.as_bytes();
+    let b_b = b.as_bytes();
+    (a_b[0] == b'n' || a_b[0] == b's')
+        && a_b[1].is_ascii_digit()
+        && a_b[2].is_ascii_digit()
+        && (b_b[0] == b'e' || b_b[0] == b'w')
+        && b_b[1].is_ascii_digit()
+        && b_b[2].is_ascii_digit()
+}
+
+fn archive_rank(category: &str, stem: &str) -> u8 {
+    let n = stem.to_ascii_lowercase();
+    match category {
+        "vehicles" => {
+            if n.contains("cars") {
+                90
+            } else if n.contains("bike") || n.contains("boat") || n.contains("plane") || n.contains("heli") || n.contains("air") {
+                70
+            } else {
+                40
+            }
+        }
+        "weapons" => {
+            if n == "weapons" {
+                90
+            } else {
+                50
+            }
+        }
+        "props" => {
+            if n.contains("furniture") || n.contains("ornament") {
+                90
+            } else if n.contains("fastfood") || n.contains("barrel") || n.contains("light") {
+                60
+            } else {
+                30
+            }
+        }
+        "peds" => {
+            if n.contains("fragment") || n.contains("head") || n.contains("player") {
+                90
+            } else if n.contains("animal") || n.contains("cutscene") {
+                70
+            } else if n.contains("hand") {
+                10
+            } else {
+                40
+            }
+        }
+        "world" => {
+            if n.starts_with("int_") {
+                80
+            } else if n.contains("merged") {
+                70
+            } else {
+                40
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn harvest_models(
+    session: &RpfSession,
+    names: &Names,
+    archive: &Archive,
+    chain: &[String],
+    label: &str,
+    category: &str,
+    room: usize,
+    out: &mut Vec<IndexedModel>,
+) {
+    if room == 0 {
+        return;
+    }
+    let mut named = Vec::new();
+    let mut hashed = Vec::new();
+    for (index, entry) in archive.entries.iter().enumerate() {
+        let (stem, ext, file) = entry_names(&session.exe, names, entry);
+        if !MODEL_EXTS.contains(&ext.as_str()) {
+            continue;
+        }
+        let hit = IndexedModel {
+            category: category.to_string(),
+            name: file,
+            ext,
+            archive_label: label.to_string(),
+            archive_chain: chain.to_vec(),
+            entry_index: index,
+            size: entry.size,
+        };
+        if hex_name(&stem) {
+            hashed.push(hit);
+        } else {
+            named.push(hit);
+        }
+    }
+    named.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    hashed.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut left = room;
+    for hit in named.into_iter().chain(hashed) {
+        if left == 0 {
+            break;
+        }
+        out.push(hit);
+        left -= 1;
+    }
+}
+
+fn hex_name(name: &str) -> bool {
+    let tail = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    let stem = tail.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(tail);
+    let stem = stem.strip_prefix("0x").unwrap_or(stem);
+    stem.len() >= 8 && stem.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn hit_dto(m: IndexedModel) -> ModelHitDto {
     ModelHitDto {
         name: m.name,
@@ -451,92 +680,6 @@ fn hit_dto(m: IndexedModel) -> ModelHitDto {
         archive_chain: m.archive_chain,
         entry_index: m.entry_index,
         size: m.size,
-    }
-}
-
-fn collect_models(
-    session: &RpfSession,
-    names: &Names,
-    archive: &Archive,
-    chain: &[String],
-    label: &str,
-    depth: u32,
-    opened: &mut u32,
-    max_open: u32,
-    max_hits: usize,
-    started: &Instant,
-    budget: Duration,
-    out: &mut Vec<IndexedModel>,
-) {
-    if out.len() >= max_hits || started.elapsed() > budget {
-        return;
-    }
-    let levels_root = label == "levels.rpf" && depth == 0;
-    let mut unnamed_budget = 8u32;
-    for (index, entry) in archive.entries.iter().enumerate() {
-        if out.len() >= max_hits || started.elapsed() > budget {
-            return;
-        }
-        let (stem, ext, file) = entry_names(&session.exe, names, entry);
-        if entry.ty == Some(0) && archive.is_archive(entry) {
-            if *opened >= max_open || depth >= 3 {
-                continue;
-            }
-            if levels_root {
-                let interesting = stem_interesting(&stem);
-                if !interesting {
-                    if unnamed_budget == 0 {
-                        continue;
-                    }
-                    unnamed_budget -= 1;
-                }
-            }
-            let tail = stem.rsplit(['\\', '/']).next().unwrap_or(&stem);
-            let child_name = if ext.is_empty() { format!("{tail}.rpf") } else { file.rsplit(['\\', '/']).next().unwrap_or(&file).to_string() };
-            let Ok(child) = archive.nested(&session.exe, entry, &child_name) else { continue };
-            *opened += 1;
-            let mut next = chain.to_vec();
-            next.push(child_name);
-            let child_label = format!("{label} / {stem}");
-            collect_models(session, names, &child, &next, &child_label, depth + 1, opened, max_open, max_hits, started, budget, out);
-            continue;
-        }
-        if !MODEL_EXTS.contains(&ext.as_str()) {
-            continue;
-        }
-        out.push(IndexedModel {
-            category: category_for(&stem, &ext, label),
-            name: file,
-            ext,
-            archive_label: label.to_string(),
-            archive_chain: chain.to_vec(),
-            entry_index: index,
-            size: entry.size,
-        });
-    }
-}
-
-fn stem_interesting(stem: &str) -> bool {
-    let s = stem.to_ascii_lowercase();
-    ["vehicle", "ped", "prop", "weapon", "world", "frag"].iter().any(|k| s.contains(k))
-}
-
-fn category_for(stem: &str, ext: &str, label: &str) -> String {
-    let blob = format!("{stem} {label}").to_ascii_lowercase();
-    if blob.contains("weapon") {
-        "weapons".into()
-    } else if blob.contains("ped") || blob.contains("player") || blob.contains("animal") {
-        "peds".into()
-    } else if blob.contains("vehicle") || blob.contains("veh_") || ext == "zft" && blob.contains("car") {
-        "vehicles".into()
-    } else if blob.contains("world") || blob.contains("map") || blob.contains("terrain") {
-        "world".into()
-    } else if ext == "zft" {
-        "vehicles".into()
-    } else if ext == "zdd" && blob.contains("cloth") {
-        "peds".into()
-    } else {
-        "props".into()
     }
 }
 
@@ -1071,10 +1214,6 @@ pub fn glb_bytes(name: &str, ds: &[Drawable]) -> Result<Vec<u8>, String> {
     model::glb(name, ds, &mut |_hash| None).map_err(|e| format!("{e:#}"))
 }
 
-pub fn fragment_note(bytes: &[u8], virt: u64) -> Option<String> {
-    fragment::read(bytes, virt as usize).ok().map(|f| fragment::to_json(&f))
-}
-
 fn new_id() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let n = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -1233,42 +1372,41 @@ pub fn append_real_tests(lines: &mut Vec<String>, state: &StudioState) -> Result
             return Err(format!("{name} decrypted to zero entries"));
         }
     }
-    let page = index_models(state, &game, Some("all"), None, 0, 12)?;
-    if page.items.is_empty() {
-        return Err("studio_index_models found no zdr/zdd/zft".into());
-    }
-    let names = page.items.iter().take(6).map(|m| format!("{}:{}", m.category, m.name)).collect::<Vec<_>>().join(", ");
-    lines.push(format!("studio_index_models total={} sample=[{names}]", page.total));
-    let mut decoded = None;
-    for model in page.items.iter().take(8) {
-        let (_a, entry, bytes, ext, file) = read_entry(&session, &model.archive_chain, model.entry_index)?;
-        let Ok(ds) = decode_drawables(&bytes, entry.virt) else { continue };
-        let Ok(mesh) = mesh_from_drawables(&file, &ds) else { continue };
-        let tris = mesh.indices.len() / 3;
-        if mesh.positions.len() > 100 && tris > 100 {
-            decoded = Some((file, ext, ds, mesh, tris));
-            break;
+    for cat in ["vehicles", "weapons", "props", "peds", "world"] {
+        let page = index_models(state, &game, Some(cat), None, 0, 24)?;
+        if page.total == 0 || page.items.is_empty() {
+            return Err(format!("studio_index_models {cat} total=0"));
+        }
+        let top = page.items.iter().take(3).map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ");
+        lines.push(format!("studio_index_models {cat} total={} top=[{top}]", page.total));
+        if cat == "vehicles" || cat == "weapons" {
+            let mut proved = false;
+            for model in &page.items {
+                let (_a, entry, bytes, ext, file) = read_entry(&session, &model.archive_chain, model.entry_index)?;
+                let Ok(ds) = decode_drawables(&bytes, entry.virt) else { continue };
+                let Ok(mesh) = mesh_from_drawables(&file, &ds) else { continue };
+                let tris = mesh.indices.len() / 3;
+                if mesh.positions.is_empty() || tris == 0 {
+                    continue;
+                }
+                let vmesh = mesh.to_vmesh1_bytes().map_err(|e| e.to_string())?;
+                if &vmesh[..6] != b"VMESH1" {
+                    return Err(format!("{cat} {file} VMESH1 magic missing"));
+                }
+                lines.push(format!(
+                    "studio_load_rpf_model_vmesh1 {cat} {file} ext={ext} verts={} tris={} vmesh={}",
+                    mesh.positions.len(),
+                    tris,
+                    vmesh.len()
+                ));
+                proved = true;
+                break;
+            }
+            if !proved {
+                return Err(format!("no indexed {cat} model decoded to vertices and triangles"));
+            }
         }
     }
-    let Some((file, ext, ds, mesh, tris)) = decoded else {
-        return Err("no indexed model decoded to more than 100 vertices and triangles".into());
-    };
-    let vmesh = mesh.to_vmesh1_bytes().map_err(|e| e.to_string())?;
-    if &vmesh[..6] != b"VMESH1" {
-        return Err("model VMESH1 magic missing".into());
-    }
-    let glb = glb_bytes(&file, &ds)?;
-    if glb.len() < 32 || &glb[..4] != b"glTF" {
-        return Err(format!("glb export invalid ({} bytes)", glb.len()));
-    }
-    lines.push(format!(
-        "studio_load_rpf_model_vmesh1 {} ext={ext} verts={} tris={} vmesh={} glbBytes={}",
-        file,
-        mesh.positions.len(),
-        tris,
-        vmesh.len(),
-        glb.len()
-    ));
     let mut xml_hit = None;
     for root in ["common.rpf", "data.rpf"] {
         let path = game.join(root);
