@@ -1,5 +1,6 @@
 #include "stream_hook.hpp"
 #include "../../scarlett_image.hpp"
+#include "../../vise-textures/src/residency.hpp"
 
 #include "readable_regions.hpp"
 #include <vector>
@@ -1677,6 +1678,214 @@ bool StreamHook::uninstall() noexcept {
     return restored && raw_restored && g_stream_hook.in_flight.load(std::memory_order_acquire) == 0u;
 #else
     return true;
+#endif
+}
+
+#if VISE_VFS_STREAM_WIN64
+namespace {
+
+// The texture-set calls of vise-textures (residency.hpp), bound once with the same
+// checks: the find entry's bytes and the first eight bytes of the three others.
+struct NeededTextureCalls {
+    vise_textures::TextureSetApi api{};
+    bool bound = false;
+    bool faulted = false;  // a call faulted or the entry points differ: never call again
+    bool fault_reported = false;
+};
+NeededTextureCalls g_needed_textures{};
+
+uint64_t needs_word(uintptr_t address) noexcept {
+    uint64_t value = 0u;
+    return safe_read_bytes(address, &value, sizeof(value)) ? value : 0u;
+}
+
+bool bind_needed_texture_calls(uintptr_t game_base) noexcept {
+    namespace ts = vise_textures::texture_sets_1021;
+    if (g_needed_textures.bound || g_needed_textures.faulted) {
+        return g_needed_textures.bound;
+    }
+    std::array<uint8_t, vise_textures::kFindEntryBytes> find_bytes{};
+    const uintptr_t find = game_base + ts::kFind;
+    const auto entry = [&](uintptr_t rva, uint64_t first) {
+        return vise::scarlett::executable_code_at(game_base + rva) && needs_word(game_base + rva) == first;
+    };
+    if (!vise::scarlett::executable_code_at(find) ||
+        !safe_read_bytes(find, find_bytes.data(), find_bytes.size()) ||
+        !vise_textures::is_find_entry(find_bytes.data()) ||
+        !entry(ts::kRequest, ts::kRequestFirst) || !entry(ts::kLoaded, ts::kLoadedFirst) ||
+        !entry(ts::kRelease, ts::kReleaseFirst)) {
+        g_needed_textures.faulted = true;
+        return false;
+    }
+    auto& api = g_needed_textures.api;
+    api.find = addr_to_fn<decltype(api.find)>(find);
+    api.request = addr_to_fn<decltype(api.request)>(game_base + ts::kRequest);
+    api.loaded = addr_to_fn<decltype(api.loaded)>(game_base + ts::kLoaded);
+    api.release = addr_to_fn<decltype(api.release)>(game_base + ts::kRelease);
+    g_needed_textures.bound = true;
+    return true;
+}
+
+bool seh_texture_known(const vise_textures::TextureSetApi& api, uint64_t key, bool* out_known) noexcept {
+    *out_known = false;
+#if defined(_MSC_VER)
+    __try {
+#endif
+        *out_known = api.find(key) != nullptr;
+        return true;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#endif
+}
+
+bool seh_texture_request(const vise_textures::TextureSetApi& api, const uint64_t* keys, uint32_t count,
+                         uint32_t* out_handle) noexcept {
+    *out_handle = kNeedsNoHandle;
+#if defined(_MSC_VER)
+    __try {
+#endif
+        // Tier zero, as vise-textures requests added textures: the base mip group.
+        const vise_textures::TextureKeys range{keys, count};
+        uint32_t handle = kNeedsNoHandle;
+        api.request(&handle, &range, 0u, 0u, 0u);
+        *out_handle = (handle & 0x1FFFFFFFu) != 0u ? handle : kNeedsNoHandle;
+        return true;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#endif
+}
+
+bool seh_texture_release(const vise_textures::TextureSetApi& api, uint32_t handle) noexcept {
+#if defined(_MSC_VER)
+    __try {
+#endif
+        uint32_t copy = handle;
+        api.release(&copy);
+        return true;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#endif
+}
+
+struct LiveNeedsOps {
+    uintptr_t game_base = 0u;
+    IsLoadedFn fn_is_loaded = nullptr;
+
+    [[nodiscard]] bool faulted() const noexcept { return g_needed_textures.faulted; }
+
+    uint64_t owner() const noexcept {
+        return needs_word(game_base + vise_textures::texture_sets_1021::kSetPool);
+    }
+
+    // False when the query faulted: the caller keeps what it holds and asks again.
+    bool is_loaded(uint32_t str_index, bool& loaded) noexcept {
+        return seh_check_is_loaded(fn_is_loaded, str_index, &loaded);
+    }
+
+    bool known(uint64_t key) noexcept {
+        bool found = false;
+        if (!bind_needed_texture_calls(game_base) ||
+            !seh_texture_known(g_needed_textures.api, key, &found)) {
+            g_needed_textures.faulted = true;
+            return false;
+        }
+        return found;
+    }
+
+    bool has_room(std::size_t count) noexcept {
+        return vise_textures::texture_sets_1021::has_room(game_base, count, needs_word);
+    }
+
+    uint32_t request(std::span<const uint64_t> keys) noexcept {
+        uint32_t handle = kNeedsNoHandle;
+        if (!bind_needed_texture_calls(game_base) ||
+            !seh_texture_request(g_needed_textures.api, keys.data(), static_cast<uint32_t>(keys.size()), &handle)) {
+            g_needed_textures.faulted = true;
+            return kNeedsNoHandle;
+        }
+        return handle;
+    }
+
+    void release(uint32_t handle) noexcept {
+        if (!bind_needed_texture_calls(game_base) || !seh_texture_release(g_needed_textures.api, handle)) {
+            g_needed_textures.faulted = true;
+        }
+    }
+};
+
+// The fault, once, wherever it first happened (a lookup, request or release), and the
+// sets granted before it that are now forgotten without being let go.
+void report_needs_fault(NeedsResidency& needs, std::vector<std::string>& log) noexcept {
+    try {
+        if (g_needed_textures.faulted && !g_needed_textures.fault_reported) {
+            g_needed_textures.fault_reported = true;
+            log.push_back("texture-set entry points differ or a call faulted; .needs lists are not held");
+        }
+        if (const std::size_t abandoned = needs.take_abandoned(); abandoned != 0u) {
+            log.push_back(std::to_string(abandoned) +
+                          " texture set(s) granted before the fault may not have been let go; the title "
+                          "keeps those until it rebuilds its texture-set manager or exits");
+        }
+    } catch (...) {
+    }
+}
+
+} // namespace
+#endif
+
+void StreamHook::update_needed_textures(NeedsResidency& needs, std::vector<std::string>& log) noexcept {
+#if VISE_VFS_STREAM_WIN64
+    const StreamCall call(this);
+    if (!call || g_stream_hook.index == nullptr || needs.lists() == 0u) {
+        return;
+    }
+    try {
+        LiveNeedsOps ops{g_stream_hook.game_base, g_stream_hook.fn_is_loaded};
+        needs.update(*g_stream_hook.index, ops, log);
+    } catch (...) {
+    }
+    report_needs_fault(needs, log);
+#else
+    (void)needs;
+    (void)log;
+#endif
+}
+
+void StreamHook::replace_needed_textures(NeedsResidency& needs, std::vector<NeedsList> lists,
+                                         std::vector<std::string>& log) noexcept {
+#if VISE_VFS_STREAM_WIN64
+    try {
+        LiveNeedsOps ops{g_stream_hook.game_base, g_stream_hook.fn_is_loaded};
+        needs.replace(std::move(lists), ops);
+    } catch (...) {
+    }
+    report_needs_fault(needs, log);
+#else
+    try {
+        needs.reset(std::move(lists));
+    } catch (...) {
+    }
+    (void)log;
+#endif
+}
+
+void StreamHook::release_needed_textures(NeedsResidency& needs, std::vector<std::string>& log) noexcept {
+#if VISE_VFS_STREAM_WIN64
+    try {
+        LiveNeedsOps ops{g_stream_hook.game_base, g_stream_hook.fn_is_loaded};
+        needs.release_all(ops);
+    } catch (...) {
+    }
+    report_needs_fault(needs, log);
+#else
+    (void)needs;
+    (void)log;
 #endif
 }
 

@@ -105,6 +105,34 @@ How the ranges reach the title's reads:
 [vise-vfs] [stream:sync_error] ...\addon\0x0123456789abcdef.zmt (the game registered the file, but not under its number (left registered under its file name) (number 0x0123456789abcdef, typeId=80, strIdx=...))
 ```
 
+### Textures a loose model needs (`<file>.needs`)
+
+A loose `.zft`, `.zdr` or `.zdd` has no external texture list of its own. When it replaces a stock asset, `vise-vfs` keeps the stock entry's list (archive TOC column `0x97C27D974803FFEC`); a new `addon/` asset has none. A stock texture that only the loose model draws with is then never loaded, and the model shows a placeholder. A sidecar next to the file lists such textures by their 64-bit key:
+
+```text
+mods/stream/my_car/my_car.zft
+mods/stream/my_car/my_car.zft.needs
+```
+
+```text
+# my_car.zft.needs: one texture key per line, with or without 0x
+0x24F99B4113561B3F
+fffaaf03d8994415   # the badge
+```
+
+- While the file's streaming slot holds the loose file (`intercepted_at_mount`, `replaced_late` or `registered_addon`) and is loaded, `vise-vfs` holds the base mips of the listed textures through the title's texture sets, the call `vise-textures` makes for the textures it adds (tier zero, at most 256 keys a set, only when the set pools have room). When the slot is unloaded it lets them go. Higher mips stream as the title decides; they are not requested. If the slot's load state cannot be read, the sets held stay as they are until it can.
+- The stock list stays as it is; the sidecar adds to it.
+- Rules: up to 16 hex digits per key, `#` comments and blank lines allowed, at most 4,096 keys and 256 KiB. A line that is not a key rejects the whole sidecar. Keys the title's texture directory does not know when the model first loads are left out, with one log line naming them. When it knows none of them yet, one line says so and the list is tried again while the model is loaded.
+- A sidecar is used only next to a `.zft`, `.zdr` or `.zdd` that the scan uses (not one that lost a duplicate stem); otherwise it is ignored with one log line. Sidecars are never stream files themselves. Live Rescan reads them again. A list whose stream file and keys did not change keeps its sets through it, and the slot that held the loose file before the rescan stays its own while the next sync skips it as loaded; a changed or dropped list lets go of its sets.
+- Only on `1.0.2.1`: the texture-set entry points are checked as `vise-textures` checks them, and no set is requested when they differ, or after a call faults (one log line, wherever the fault happened). Calls stop at a fault, releases too: sets granted before it may stay with the title until it rebuilds its texture-set manager or exits (one line with their count).
+
+```text
+[vise-vfs] [needs] 1 of 1 .needs list(s) used, 2 texture key(s)
+[vise-vfs] [needs] ...\my_car\my_car.zft: holding the base mips of 2 texture(s) from its .needs while it is loaded
+```
+
+The "holding" line counts the keys in sets the title granted (`256 of 300 ...; the rest when the texture-set pools have room` while some wait for room, then one more line when all are granted). It does not confirm that the mips are resident yet.
+
 ## Configuration (`vise-vfs.ini`)
 
 Optional INI placed in the runner directory (or `plugins/vise-vfs.ini`):

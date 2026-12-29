@@ -270,6 +270,8 @@ struct VfsRuntime {
     MetaPathTracer meta_tracer{};
     vise_vfs::StreamIndex stream_index{};
     vise_vfs::StreamHook stream_hook{};
+    // Title thread only (and shutdown): `.needs` lists of the stream files.
+    vise_vfs::NeedsResidency needs{};
 
     std::atomic<bool> verbose_log{false};
     std::atomic<bool> log_first_hits{true};
@@ -560,6 +562,31 @@ void on_stream_event(vise_vfs::StreamEventKind kind,
     const auto level = kind == vise_vfs::StreamEventKind::BindFailed ? VISE_LOG_ERROR
                      : is_warn ? VISE_LOG_WARN : VISE_LOG_INFO;
     log_hook_event(*rt, level, line);
+}
+
+// Reads the `.needs` sidecars of a stream scan. Sets held for a list the scan changed
+// or dropped are let go; an unchanged list keeps its own.
+void load_stream_needs(VfsRuntime& rt, const vise_vfs::StreamScanStats& st) {
+    std::vector<std::string> messages;
+    auto lists = vise_vfs::load_needs(st.needs_sidecars, rt.stream_index.snapshot_entries(), messages);
+    for (std::size_t i = 0u; i < messages.size() && i < 64u; ++i) {
+        log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] [needs] " + messages[i]);
+    }
+    if (!st.needs_sidecars.empty()) {
+        std::size_t keys = 0u;
+        for (const auto& list : lists) {
+            keys += list.keys.size();
+        }
+        log_msg(rt.host, VISE_LOG_INFO,
+                "[vise-vfs] [needs] " + std::to_string(lists.size()) + " of " +
+                    std::to_string(st.needs_sidecars.size()) + " .needs list(s) used, " +
+                    std::to_string(keys) + " texture key(s)");
+    }
+    std::vector<std::string> lines;
+    rt.stream_hook.replace_needed_textures(rt.needs, std::move(lists), lines);
+    for (const auto& line : lines) {
+        log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] [needs] " + line);
+    }
 }
 
 void format_stream_scan_summary(VfsRuntime& rt, const vise_vfs::StreamScanStats& st, const char* reason) {
@@ -1698,6 +1725,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
             const auto stream_st = rt->stream_index.scan(
                 rt->stream_dir, rt->config.max_files, rt->pkg_stream_roots);
             format_stream_scan_summary(*rt, stream_st, "hot-rescan stream");
+            load_stream_needs(*rt, stream_st);
             if (stream_st.file_count > 0u && !rt->stream_hook.installed() &&
                 !rt->stream_hook_permanently_failed.load(std::memory_order_acquire) &&
                 !rt->attach_watcher_active.load(std::memory_order_acquire)) {
@@ -1748,6 +1776,15 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
         }
     }
 
+    // Textures of `.needs` lists follow their stream files' slots, four times a second at 60 fps.
+    if (rt->needs.lists() > 0u && rt->stream_hook.installed() && (tick % 15u) == 0u) {
+        std::vector<std::string> lines;
+        rt->stream_hook.update_needed_textures(rt->needs, lines);
+        for (const auto& line : lines) {
+            log_msg(rt->host, VISE_LOG_INFO, "[vise-vfs] [needs] " + line);
+        }
+    }
+
     if (rt->menu_ext != nullptr &&
         (rt->menu_stats_dirty.exchange(false, std::memory_order_acq_rel) || (tick % 60u) == 0u)) {
         refresh_vise_menu_stats(*rt, false);
@@ -1788,6 +1825,13 @@ bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
             }
         }
         const bool ranges_drained = vise_vfs::range_reads::remove();
+        {
+            std::vector<std::string> lines;
+            runtime.stream_hook.release_needed_textures(runtime.needs, lines);
+            for (const auto& line : lines) {
+                log_msg(host, VISE_LOG_WARN, "[vise-vfs] [needs] " + line);
+            }
+        }
         const bool stream_drained = runtime.stream_hook.uninstall();
         const bool device_drained = runtime.hook.uninstall();
         if (runtime.config.log_meta_paths) {
@@ -1869,6 +1913,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         const auto stream_stats = rt->stream_index.scan(
             rt->stream_dir, rt->config.max_files, rt->pkg_stream_roots);
         format_stream_scan_summary(*rt, stream_stats, "initial stream scan");
+        load_stream_needs(*rt, stream_stats);
 
         bool wait_device = false;
         bool wait_stream = false;

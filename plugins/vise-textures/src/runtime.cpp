@@ -208,12 +208,7 @@ std::uint64_t word_at(const void* p) {
 // ---- GTA VI 1.0.2.1 texture sets -------------------------------------------------------------
 // A set holds a streaming reference independently of the shader binding.
 // Check the actual entry points in addition to the image identity gate.
-constexpr std::uintptr_t kSetPool = 0x98CC208;
-constexpr std::uintptr_t kNodePool = 0x98CC210;
-constexpr std::uintptr_t kEntryPool = 0x98D26A0;
-constexpr std::uintptr_t kSetQueue = 0x98CC258;
-constexpr std::uintptr_t kSetStorage = 0x98CC2C8;
-constexpr std::uintptr_t kNodeStorage = 0x98CC2D8;
+constexpr std::uintptr_t kSetPool = texture_sets_1021::kSetPool;
 
 std::uint64_t game_word(std::uintptr_t rva) {
     return word_at(reinterpret_cast<const void*>(g_game + rva));
@@ -228,35 +223,22 @@ bool bind_sets() {
         fn = reinterpret_cast<Fn>(g_game + rva);
         return true;
     };
-    const std::uintptr_t find = g_game + 0x4F66960;
+    namespace ts = texture_sets_1021;
+    const std::uintptr_t find = g_game + ts::kFind;
     const auto* code = reinterpret_cast<const std::uint8_t*>(find);
     if (!readable_ptr(code, kFindEntryBytes, true) || !is_find_entry(code)) {
         return false;
     }
     g_sets.find = reinterpret_cast<decltype(g_sets.find)>(find);
-    return bind(g_sets.request, 0x2EAEB0, 0x8348535557565641ull) &&
-           bind(g_sets.loaded, 0x4E3EE00, 0x4804A8D4C1058B48ull) &&
-           bind(g_sets.release, 0x4E3AF50, 0x4C118B20EC834856ull);
+    return bind(g_sets.request, ts::kRequest, ts::kRequestFirst) &&
+           bind(g_sets.loaded, ts::kLoaded, ts::kLoadedFirst) &&
+           bind(g_sets.release, ts::kRelease, ts::kReleaseFirst);
 }
 
-// The set and key-node pools are initialized separately from the texture
-// directory (0x5B13A00). The allocator traps on exhaustion. Leave room for
-// the whole batch before handing it to the game.
 bool can_request(std::size_t count) {
-    const auto available = [](std::uintptr_t rva, std::size_t needed) {
-        const auto pool = game_word(rva);
-        if (pool == 0) {
-            return false;
-        }
-        const auto capacity = word_at(reinterpret_cast<const void*>(pool + 8)) >> 32;
-        const auto used = static_cast<std::uint32_t>(word_at(reinterpret_cast<const void*>(pool + 16)));
-        return capacity >= used + needed;
-    };
-    // Bits 32..47 of the queue's free-list head hold the next slot.
-    return game_word(kSetStorage) && game_word(kNodeStorage) &&
-           game_word(kSetQueue + 8) && game_word(kSetQueue + 0x20) &&
-           ((game_word(kSetQueue) >> 32) & 0xFFFFu) != 0xFFFFu &&
-           available(kSetPool, 1) && available(kNodePool, count) && available(kEntryPool, count);
+    return texture_sets_1021::has_room(g_game, count, [](std::uintptr_t address) {
+        return word_at(reinterpret_cast<const void*>(address));
+    });
 }
 
 bool seh_update_set(BaseMipSet& set, bool release) {
