@@ -919,6 +919,8 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
         return true;
     };
     const bool force_bundled = (desc.flags & VISE_PAUSE_ENTRY_FLAG_BUNDLED) != 0u;
+    if (force_bundled && !pause_backend_.plugins_ready)
+        return VISE_ERR_NOT_SUPPORTED;
     const bool owner_has_top_level = std::any_of(
         pause_slots_.begin(), pause_slots_.end(),
         [&owner](const PauseSlot& slot) noexcept {
