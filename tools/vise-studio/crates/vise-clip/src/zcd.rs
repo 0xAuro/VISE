@@ -12,12 +12,24 @@ const CLIP_VERSION: u8 = 0x41;
 /// Clip summary plus dictionary counts the frozen DTO does not store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClipInspect {
+    pub clips: Vec<ClipDetail>,
     pub summary: ClipSummary,
     pub clip_count: u32,
     pub track_count: u32,
     pub bone_ids: Vec<u32>,
     pub version_nibble: u8,
     pub support: SupportBadge,
+}
+
+/// Per-clip metadata; aggregate fields on `ClipInspect` remain unchanged.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipDetail {
+    pub name: String,
+    pub hash: u32,
+    pub duration: f32,
+    pub frame_count: u32,
+    pub track_count: u32,
+    pub bone_ids: Vec<u32>,
 }
 
 /// Inspect a loose `.zcd`.
@@ -38,6 +50,7 @@ pub fn inspect_zcd(bytes: &[u8], name: &str) -> StudioResult<ClipInspect> {
     match walk(sys) {
         Some(found) => Ok(finish(name, nibble, found)),
         None => Ok(ClipInspect {
+            clips: Vec::new(),
             summary: ClipSummary {
                 name: name.to_string(),
                 duration: 0.0,
@@ -55,6 +68,7 @@ pub fn inspect_zcd(bytes: &[u8], name: &str) -> StudioResult<ClipInspect> {
 }
 
 struct Found {
+    clips: Vec<ClipDetail>,
     duration: f32,
     frame_count: u32,
     bone_ids: Vec<u32>,
@@ -74,6 +88,7 @@ fn finish(name: &str, nibble: u8, found: Found) -> ClipInspect {
         SupportBadge::Mount
     };
     ClipInspect {
+        clips: found.clips,
         summary: ClipSummary {
             name: name.to_string(),
             duration: found.duration,
@@ -100,6 +115,7 @@ fn walk(sys: &[u8]) -> Option<Found> {
     }
     let table = sp(sys, 0x48)?;
     let mut found = Found {
+        clips: Vec::new(),
         duration: 0.0,
         frame_count: 0,
         bone_ids: Vec::new(),
@@ -127,7 +143,29 @@ fn walk(sys: &[u8]) -> Option<Found> {
             let obj = sp(sys, node + 8)?;
             if !seen_obj.contains(&obj) {
                 seen_obj.push(obj);
+                let before_frames = found.frame_count;
+                let before_tracks = found.bone_ids.len();
                 read_clip(sys, obj, &mut found)?;
+                let name = sp(sys, obj + 0x28)
+                    .and_then(|start| {
+                        let tail = sys.get(start..start.saturating_add(256).min(sys.len()))?;
+                        let end = tail.iter().position(|b| *b == 0)?;
+                        Some(String::from_utf8_lossy(&tail[..end]).into_owned())
+                    })
+                    .unwrap_or_else(|| format!("0x{key:08x}"));
+                let name = name
+                    .strip_prefix("pack:/")
+                    .and_then(|s| s.strip_suffix(".clip"))
+                    .unwrap_or(&name)
+                    .to_string();
+                found.clips.push(ClipDetail {
+                    name,
+                    hash: u32(sys, obj + 0x58)?,
+                    duration: f32(sys, obj + 0x78)?,
+                    frame_count: found.frame_count - before_frames,
+                    track_count: (found.bone_ids.len() - before_tracks) as u32,
+                    bone_ids: found.bone_ids[before_tracks..].to_vec(),
+                });
             }
             match sp(sys, node + 0x10) {
                 Some(next) => node = next,
@@ -292,6 +330,7 @@ mod tests {
         put_u64(&mut sys, clip + 0x28, VBASE + name as u64);
         put_u64(&mut sys, clip + 0x40, VBASE + tags as u64);
         put_u64(&mut sys, clip + 0x48, VBASE + props as u64);
+        put_u32(&mut sys, clip + 0x58, 0x11);
         put_u64(&mut sys, clip + 0x68, VBASE + parts as u64);
         put_u16(&mut sys, clip + 0x70, 1);
         put_f32(&mut sys, clip + 0x78, 1.25);
@@ -321,6 +360,10 @@ mod tests {
         assert_eq!(inspect.track_count, 2);
         assert_eq!(inspect.bone_ids, vec![0xA11, 0xB22]);
         assert_eq!(inspect.summary.name, "custom@wave");
+        assert_eq!(inspect.clips[0].name, "wave");
+        assert_eq!(inspect.clips[0].hash, 0x11);
+        assert_eq!(inspect.clips[0].frame_count, 30);
+        assert_eq!(inspect.clips[0].bone_ids, vec![0xA11, 0xB22]);
     }
 
     #[test]

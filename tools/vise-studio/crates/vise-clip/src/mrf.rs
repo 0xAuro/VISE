@@ -11,6 +11,25 @@ const VERSION: u32 = 19;
 
 /// Inspect a raw MoVE v19 network into state nodes, signal nodes, and edges.
 pub fn inspect_mrf(bytes: &[u8], name: &str) -> StudioResult<MrfGraph> {
+    Ok(inspect_mrf_details(bytes, name)?.graph)
+}
+
+/// Additional binary facts for editors without changing the frozen graph DTO.
+pub struct MrfInspectDetails {
+    pub graph: MrfGraph,
+    pub name_hash: u32,
+    pub node_count: usize,
+    pub signals: Vec<(u32, u8)>,
+    pub machines: Vec<MrfMachineInspect>,
+}
+
+pub struct MrfMachineInspect {
+    pub initial_state: u32,
+    pub states: Vec<u32>,
+    pub transition_words: Vec<u32>,
+}
+
+pub fn inspect_mrf_details(bytes: &[u8], name: &str) -> StudioResult<MrfInspectDetails> {
     if bytes.len() >= 4 && &bytes[..4] == b"RSC8" {
         return Err(StudioError::invalid_format(
             "file is RSC8; MoVE networks are raw",
@@ -33,24 +52,32 @@ pub fn inspect_mrf(bytes: &[u8], name: &str) -> StudioResult<MrfGraph> {
     let mut o = 0x20usize;
     let count_a = take_u32(bytes, &mut o, "countA")?;
     if count_a > 1_000_000 {
-        return Err(StudioError::invalid_format(format!("countA {count_a} is not plausible")));
+        return Err(StudioError::invalid_format(format!(
+            "countA {count_a} is not plausible"
+        )));
     }
     skip(bytes, &mut o, count_a as usize * 4, "arrA")?;
     let count_b = take_u32(bytes, &mut o, "countB")?;
     if count_b > 1_000_000 {
-        return Err(StudioError::invalid_format(format!("countB {count_b} is not plausible")));
+        return Err(StudioError::invalid_format(format!(
+            "countB {count_b} is not plausible"
+        )));
     }
     skip(bytes, &mut o, count_b as usize * 4, "arrB")?;
     let _field34 = take_u32(bytes, &mut o, "field34")?;
     let count_c = take_u32(bytes, &mut o, "countC")?;
     if count_c > 1_000_000 {
-        return Err(StudioError::invalid_format(format!("countC {count_c} is not plausible")));
+        return Err(StudioError::invalid_format(format!(
+            "countC {count_c} is not plausible"
+        )));
     }
     let mut signals = Vec::with_capacity(count_c as usize);
+    let mut raw_signals = Vec::with_capacity(count_c as usize);
     for _ in 0..count_c {
         let hash = take_u32(bytes, &mut o, "signal hash")?;
         let kind = take_u8(bytes, &mut o, "signal type")?;
         signals.push((hash, signal_kind(kind)));
+        raw_signals.push((hash, kind));
     }
     skip(bytes, &mut o, 1 + 1 + 4 + 4, "flags")?;
     let heap = (count_a as usize + count_b as usize) * 4;
@@ -70,11 +97,41 @@ pub fn inspect_mrf(bytes: &[u8], name: &str) -> StudioResult<MrfGraph> {
         return Err(StudioError::invalid_format("truncated node stream"));
     }
     if o + node_len + tail != bytes.len() {
-        return Err(StudioError::invalid_format("leftover bytes after the network"));
+        return Err(StudioError::invalid_format(
+            "leftover bytes after the network",
+        ));
     }
     let stream = &bytes[o..o + node_len];
     let parsed = parse_stream(stream);
-    Ok(graph_from(name, &signals, &parsed))
+    let mut machines = Vec::new();
+    for (i, node) in parsed.iter().enumerate() {
+        if node.kind != "statemachine" {
+            continue;
+        }
+        let states: Vec<u32> = parsed[i + 1..]
+            .iter()
+            .take_while(|n| n.kind == "container")
+            .take(node.child_count as usize)
+            .map(|n| n.hash)
+            .collect();
+        let initial_state = if states.contains(&node.initial) {
+            node.initial
+        } else {
+            states.first().copied().unwrap_or(0)
+        };
+        machines.push(MrfMachineInspect {
+            initial_state,
+            states,
+            transition_words: node.transition_words.clone(),
+        });
+    }
+    Ok(MrfInspectDetails {
+        graph: graph_from(name, &signals, &parsed),
+        name_hash: u32(bytes, 0x14).unwrap_or(0),
+        node_count: parsed.len(),
+        signals: raw_signals,
+        machines,
+    })
 }
 
 struct Parsed {
@@ -109,7 +166,9 @@ fn graph_from(name: &str, signals: &[(u32, &'static str)], nodes: &[Parsed]) -> 
             });
             let mut states = Vec::new();
             let mut j = i + 1;
-            while j < nodes.len() && nodes[j].kind == "container" && states.len() < sm.child_count as usize
+            while j < nodes.len()
+                && nodes[j].kind == "container"
+                && states.len() < sm.child_count as usize
             {
                 let id = hex_id(nodes[j].hash);
                 out_nodes.push(MrfNode {
@@ -319,7 +378,9 @@ fn take_u32(buf: &[u8], o: &mut usize, what: &str) -> StudioResult<u32> {
 }
 
 fn take_u8(buf: &[u8], o: &mut usize, what: &str) -> StudioResult<u8> {
-    let v = *buf.get(*o).ok_or_else(|| StudioError::invalid_format(format!("truncated {what}")))?;
+    let v = *buf
+        .get(*o)
+        .ok_or_else(|| StudioError::invalid_format(format!("truncated {what}")))?;
     *o += 1;
     Ok(v)
 }
@@ -442,14 +503,34 @@ mod tests {
     fn extracts_signal_states_and_edge() {
         let graph = inspect_mrf(&synthetic(), "vise_anim_smoke").unwrap();
         assert_eq!(graph.name, "vise_anim_smoke");
-        assert!(graph.nodes.iter().any(|n| n.kind == "request" && n.id == "11111111"));
-        assert!(graph.nodes.iter().any(|n| n.kind == "state" && n.id == "22222222"));
-        assert!(graph.nodes.iter().any(|n| n.kind == "state" && n.id == "33333333"));
+        assert!(graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == "request" && n.id == "11111111"));
+        assert!(graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == "state" && n.id == "22222222"));
+        assert!(graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == "state" && n.id == "33333333"));
         assert!(graph.nodes.iter().any(|n| n.kind == "statemachine"));
         assert_eq!(graph.edges.len(), 1);
         assert_eq!(graph.edges[0].from, "22222222");
         assert_eq!(graph.edges[0].to, "33333333");
         assert_eq!(graph.edges[0].label.as_deref(), Some("11111111"));
+        let details = inspect_mrf_details(&synthetic(), "vise_anim_smoke").unwrap();
+        assert_eq!(details.name_hash, 0x5151);
+        assert_eq!(details.node_count, 3);
+        assert_eq!(details.signals, vec![(0x1111_1111, 7)]);
+        assert_eq!(details.machines.len(), 1);
+        assert_eq!(details.machines[0].initial_state, 0x2222_2222);
+        assert_eq!(details.machines[0].states, vec![0x2222_2222, 0x3333_3333]);
+        assert_eq!(
+            details.machines[0].transition_words,
+            vec![0x3333_3333, 0x8C, 0x1111_1111]
+        );
     }
 
     #[test]

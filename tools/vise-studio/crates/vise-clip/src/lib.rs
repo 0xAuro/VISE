@@ -7,9 +7,9 @@ mod mrf;
 mod pose;
 mod zcd;
 
-pub use mrf::inspect_mrf;
+pub use mrf::{inspect_mrf, inspect_mrf_details, MrfInspectDetails, MrfMachineInspect};
 pub use pose::{build_fk_pose_luau, build_fk_pose_luau_checked};
-pub use zcd::{inspect_zcd, ClipInspect};
+pub use zcd::{inspect_zcd, ClipDetail, ClipInspect};
 
 pub use vise_rsc8;
 pub use vise_studio_api as api;

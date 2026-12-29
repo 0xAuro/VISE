@@ -4,6 +4,9 @@ mod commands;
 mod state;
 mod v3;
 mod v4;
+mod catalog_data;
+mod v5_anim;
+mod v5_workbench;
 
 pub use commands::run_self_test;
 pub use state::{APP_NAME, APP_VERSION, GAME_BUILD};
@@ -55,6 +58,24 @@ pub fn run() {
             v3::studio_install_staged,
             v3::studio_export_staged_zip,
             v3::list_runner_mods,
+            v5_workbench::studio_list_vehicles,
+            v5_workbench::studio_inspect_vehicle_workbench,
+            v5_workbench::studio_preview_glb_vmesh1,
+            v5_workbench::studio_stage_model_replace_aligned,
+            v5_workbench::studio_list_named_entities,
+            v5_workbench::studio_list_game_configs,
+            v5_workbench::studio_inspect_config_doc,
+            v5_workbench::studio_apply_config_fields,
+            v5_anim::studio_index_anim_assets,
+            v5_anim::studio_inspect_rpf_zcd,
+            v5_anim::studio_inspect_local_zcd,
+            v5_anim::studio_inspect_rpf_mrf,
+            v5_anim::studio_inspect_local_mrf,
+            v5_anim::studio_anim_presets,
+            v5_anim::studio_export_anim_graph_luau,
+            v5_anim::studio_stage_anim_graph,
+            v5_anim::studio_anim_live_sync,
+            v5_anim::studio_build_fk_pose_luau,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VISE Studio");
