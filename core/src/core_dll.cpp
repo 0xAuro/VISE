@@ -12,6 +12,7 @@
 #include <vise/code_locator.hpp>
 #include <vise/core_runtime.h>
 #include <vise/external_hud.hpp>
+#include <vise/external_hud_images.hpp>
 #include <vise/fault_guard.hpp>
 #include <vise/game_backdrop.hpp>
 #include <vise/game_ui_runtime.hpp>
@@ -13807,6 +13808,11 @@ VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open)
     std::lock_guard<std::mutex> lk(g_active_core_mutex);
     if (g_active_core != nullptr)
         g_active_core->set_menu_open(is_open);
+}
+
+VISE_CORE_API int VISE_CALL vise_core_read_external_hud_image_v1(vise_external_hud_image_v1_t* image)
+{
+    return vise::core::external_hud_read_image(image);
 }
 
 VISE_CORE_API int VISE_CALL vise_core_poll_external_hud_v1(vise_external_hud_poll_v1_t* io_poll)

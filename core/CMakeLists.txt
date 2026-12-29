@@ -7,6 +7,7 @@ add_library(vise_offline_core STATIC
     src/door_natives.cpp
     src/entity_pools.cpp
     src/external_hud.cpp
+    src/external_hud_images.cpp
     src/law_natives.cpp
     src/modshop_tables.cpp
     src/shop_catalog.cpp
