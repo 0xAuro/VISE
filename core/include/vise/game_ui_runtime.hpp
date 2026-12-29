@@ -1305,6 +1305,19 @@ struct GameUiRuntime {
     // picture_load and picture_rgba share these, for all scripts and plugins.
     static constexpr std::size_t max_pictures = 64u;
     std::array<PictureEntry, max_pictures> pictures{};
+    // Ownership transfers are serialized with the game-thread drain.
+    std::mutex picture_retirement_mutex;
+    struct RetiredPicture {
+        void* texture = nullptr;
+        void* dictionary = nullptr;
+        uint32_t frames_remaining = 30u;
+    };
+    static constexpr uint32_t picture_retirement_frames = 30u;
+    std::vector<RetiredPicture> retired_pictures;
+    uint32_t picture_retirement_frame = 0u;
+    bool picture_retirement_frame_seen = false;
+    std::chrono::steady_clock::time_point picture_retirement_tick{};
+
     std::array<PictureAlias, 16> aliases{};
     std::mutex track_mutex;
     std::array<NoticeEntry, 32> notices{};

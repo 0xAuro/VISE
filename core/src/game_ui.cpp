@@ -5,6 +5,7 @@
 
 #include <vise/fault_guard.hpp>
 #include <vise/game_input_pad.hpp>
+#include <vise/game_backdrop.hpp>
 #include <vise/inline_hook.hpp>
 #include <vise/map_shapes.hpp>
 #include <vise/overlay_asset_validation.hpp>
@@ -3260,6 +3261,7 @@ struct PictureInsert {
     bool registered = false;
     // What the game refused, for the log ("the game <refused> for ...").
     const char* refused = nullptr;
+    std::vector<GameUiRuntime::RetiredPicture>* retired = nullptr;
     void* texture = nullptr;
     void* dictionary = nullptr;
     uint32_t slot = 0x3FFFFFu;
@@ -3339,7 +3341,8 @@ void picture_insert_thunk(void* user)
         insert.dictionary = insert.replacing->dictionary;
         insert.slot = insert.replacing->slot;
         insert.registered = true;
-        game.release_texture(insert.replacing->texture);
+        insert.retired->push_back({insert.replacing->texture, nullptr,
+                                   GameUiRuntime::picture_retirement_frames});
         return;
     }
 
@@ -3386,6 +3389,7 @@ void picture_insert_thunk(void* user)
 }
 
 struct PictureRelease {
+    std::vector<GameUiRuntime::RetiredPicture>* retired = nullptr;
     GameUiGame* game = nullptr;
     uint64_t image_base = 0u;
     void* texture = nullptr;
@@ -3420,12 +3424,10 @@ void picture_release_thunk(void* user)
         return;
     }
 
-    auto* count = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(release.dictionary) + 0x18u);
-    if (std::atomic_ref<uint32_t>(*count).fetch_sub(1, std::memory_order_acq_rel) == 1u) {
-        auto* const* const vtable_slots =
-            *reinterpret_cast<void* const* const*>(release.dictionary);
-        reinterpret_cast<void (*)(void*, int)>(vtable_slots[0])(release.dictionary, 1);
-    }
+    // Transfer the dictionary's existing hold to the queue before removing
+    // its store slot. Queued sprites may still hold a borrowed texture pointer.
+    release.retired->push_back({nullptr, release.dictionary,
+                                GameUiRuntime::picture_retirement_frames});
     void* store_slot = store;
     game.remove_slot(&store_slot, release.slot);
     release.removed = true;
@@ -3480,6 +3482,14 @@ vise_status_t insert_txd_pixels(
     PictureInsert& out_insert,
     const GameUiRuntime::PictureEntry* replacing = nullptr) noexcept
 {
+    std::lock_guard<std::mutex> retirement(runtime.picture_retirement_mutex);
+    try {
+        if (runtime.retired_pictures.size() == runtime.retired_pictures.capacity())
+            runtime.retired_pictures.reserve(std::max<std::size_t>(
+                16u, runtime.retired_pictures.size() * 2u));
+    } catch (...) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    }
     if (!call_lock(runtime, true)) {
         disable_pictures(runtime,
                          "game ui: picture lock faulted; pictures are off until the game restarts");
@@ -3487,6 +3497,7 @@ vise_status_t insert_txd_pixels(
     }
 
     out_insert = {};
+    out_insert.retired = &runtime.retired_pictures;
     out_insert.game = &runtime.game;
     out_insert.image_base = runtime.image_base;
     out_insert.key = key;
@@ -3531,12 +3542,21 @@ vise_status_t release_txd_picture(
     PictureRelease& out_release) noexcept
 {
     out_release = {};
+    std::lock_guard<std::mutex> retirement(runtime.picture_retirement_mutex);
+    try {
+        if (runtime.retired_pictures.size() == runtime.retired_pictures.capacity())
+            runtime.retired_pictures.reserve(std::max<std::size_t>(
+                16u, runtime.retired_pictures.size() * 2u));
+    } catch (...) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    }
     if (!call_lock(runtime, true)) {
         disable_pictures(runtime,
                          "game ui: picture lock faulted; pictures are off until the game restarts");
         return VISE_ERR_INTERNAL;
     }
 
+    out_release.retired = &runtime.retired_pictures;
     out_release.game = &runtime.game;
     out_release.image_base = runtime.image_base;
     out_release.texture = texture;
@@ -16937,6 +16957,8 @@ std::string describe_archive_census(GameUiRuntime& runtime)
             std::snprintf(part.data(), part.size(), "%s+0x%llX x%u", kinds.empty() ? "" : ", ",
                           static_cast<unsigned long long>(other.first), other.second);
             kinds += part.data();
+            if (other.first == 0x631CDD0u)
+                kinds += " (RawStreamer; not a packfile)";
         }
         line += "; passed over " + std::to_string(total) + " of another class (vtables " + kinds + ")";
     }
@@ -20878,7 +20900,17 @@ void archive_name_thunk(void* user)
 {
     auto& call = *static_cast<ArchiveCall*>(user);
     using Fn = const char* (*)(void*);
-    call.text = reinterpret_cast<Fn>(archive_virtual<Fn>(call.archive, 0x1F0u))(call.archive);
+    const char* name = reinterpret_cast<Fn>(archive_virtual<Fn>(call.archive, 0x1F0u))(call.archive);
+    call.text = nullptr;
+    if (!name)
+        return;
+    for (std::size_t i = 0u; i < sizeof(call.full); ++i) {
+        call.full[i] = name[i];
+        if (name[i] == '\0') {
+            call.text = call.full;
+            return;
+        }
+    }
 }
 
 void archive_open_thunk(void* user)
@@ -20996,10 +21028,21 @@ bool archive_guarded(ArchiveCall& call, GuardedFn fn) noexcept
     GameUiRuntime& runtime = *call.runtime;
     if (runtime.archives_faulted.load())
         return false;
-    if (call.archive && !archive_is_ours(runtime, call.archive))
-        return false;
-    if (!invoke_guarded(fn, &call).faulted)
-        return true;
+    struct CheckedCall {
+        ArchiveCall* call;
+        GuardedFn fn;
+        bool accepted = false;
+    } checked{&call, fn};
+    const auto invoke_checked = [](void* user) {
+        auto& check = *static_cast<CheckedCall*>(user);
+        if (check.call->archive &&
+            !archive_is_ours(*check.call->runtime, check.call->archive))
+            return;
+        check.accepted = true;
+        check.fn(check.call);
+    };
+    if (!invoke_guarded(invoke_checked, &checked).faulted)
+        return checked.accepted;
     if (!runtime.archives_faulted.exchange(true))
         report(runtime, "game files: a game archive call faulted; reading game files is off "
                         "until the game restarts");
@@ -21034,7 +21077,11 @@ const char* live_archive_name(void* user, void* archive)
 {
     ArchiveCall call{static_cast<GameUiRuntime*>(user)};
     call.archive = archive;
-    return archive_guarded(call, archive_name_thunk) ? call.text : nullptr;
+    thread_local std::array<char, sizeof(call.full)> name{};
+    if (!archive_guarded(call, archive_name_thunk) || !call.text)
+        return nullptr;
+    std::memcpy(name.data(), call.full, sizeof(call.full));
+    return name.data();
 }
 
 // What the last open on this thread that found nothing saw, for the log.
@@ -21843,9 +21890,20 @@ void archive_made(void** out, void* before, bool readable) noexcept
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
     if (!runtime || !out)
         return;
-    void* const archive = *out;
-    if (archive && archive != before && archive_is_ours(*runtime, archive))
-        game_ui_archive_opened(*runtime, archive, readable);
+    struct Made {
+        GameUiRuntime* runtime;
+        void** out;
+        void* before;
+        void* archive = nullptr;
+    } made{runtime, out, before};
+    const auto inspect = [](void* user) {
+        auto& one = *static_cast<Made*>(user);
+        void* archive = *one.out;
+        if (archive && archive != one.before && archive_is_ours(*one.runtime, archive))
+            one.archive = archive;
+    };
+    if (!invoke_guarded(inspect, &made).faulted && made.archive)
+        game_ui_archive_opened(*runtime, made.archive, readable);
 }
 
 } // namespace
@@ -21912,8 +21970,48 @@ bool read_live_file(GameUiRuntime& runtime, bool font, std::vector<uint8_t>& byt
     if (read_game_file(calls, file.archive, file.entry, bytes, why))
         return true;
     void* const archive = find_game_archive(calls, file.archive);
-    if (!archive)
+    if (!archive) {
+        if (!font)
+            return false;
+        // Some runners keep the library in another open Scaleform pack. Use
+        // the exact entry name, never an arbitrary movie from that pack.
+        for (uint32_t index = 0u; index < game_archive_max_slots; ++index) {
+            void* candidate = nullptr;
+            if (!calls.archive_at(calls.user, index, &candidate))
+                break;
+            if (!candidate)
+                continue;
+            const char* name = calls.archive_name(calls.user, candidate);
+            if (!name || !(game_name_holds(name, "scaleform") || game_name_holds(name, "font")))
+                continue;
+            const std::string archive_name(name);
+            std::string alternate_reason;
+            if (read_game_file(calls, archive_name, file.entry, bytes, alternate_reason)) {
+                report(runtime, ("game ui atlas: read font library from " + archive_name).c_str());
+                return true;
+            }
+        }
+        std::string disk_reason;
+        const auto& scripts = runtime.scripts_dir;
+        const auto root = std::filesystem::path(std::u8string(
+            reinterpret_cast<const char8_t*>(scripts.data()), scripts.size())).parent_path();
+        if (read_disk_fontlib(root, bytes, disk_reason)) {
+            report(runtime, ("game ui atlas: " + disk_reason).c_str());
+            return true;
+        }
+        // Use the same bounded runner/title-root discovery as the backdrop
+        // loader when scripts live beside, rather than inside, the title.
+        const auto pool = find_ui_texture_pool(root);
+        if (!pool.empty()) {
+            const auto title = pool.parent_path().parent_path().parent_path().parent_path();
+            if (title != root && read_disk_fontlib(title, bytes, disk_reason)) {
+                report(runtime, ("game ui atlas: " + disk_reason).c_str());
+                return true;
+            }
+        }
+        why += "; " + disk_reason;
         return false;
+    }
     std::string by_place;
     std::string seen;
     if (read_smallest_movie(calls, archive, bytes, by_place, seen)) {
@@ -26874,8 +26972,59 @@ void observe_prompt_stack(GameUiRuntime& runtime) noexcept
 
 } // namespace
 
+namespace {
+void retire_picture_thunk(void* user)
+{
+    auto& item = *static_cast<std::pair<GameUiRuntime*, GameUiRuntime::RetiredPicture>*>(user);
+    if (item.second.texture && item.first->game.release_texture)
+        item.first->game.release_texture(item.second.texture);
+    if (item.second.dictionary) {
+        auto* dictionary = static_cast<uint8_t*>(item.second.dictionary);
+        auto* count = reinterpret_cast<uint32_t*>(dictionary + 0x18u);
+        if (std::atomic_ref<uint32_t>(*count).fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            auto* const* slots = *reinterpret_cast<void* const* const*>(dictionary);
+            reinterpret_cast<void (*)(void*, int)>(slots[0])(dictionary, 1);
+        }
+    }
+}
+
+void drain_retired_pictures(GameUiRuntime& runtime, bool flush) noexcept
+{
+    std::lock_guard<std::mutex> guard(runtime.picture_retirement_mutex);
+    const uint32_t frame = sprite_budget_view().frame;
+    const auto now = std::chrono::steady_clock::now();
+    // Zero is also the sprite counter's value when the game frame cannot be
+    // read. In that mode age at most once per 17 ms, preserving a >=0.5s grace.
+    if (!flush && runtime.picture_retirement_frame_seen && runtime.picture_retirement_frame == frame &&
+        (frame != 0u || now - runtime.picture_retirement_tick < std::chrono::milliseconds(17)))
+        return;
+    if (runtime.retired_pictures.empty() || !call_lock(runtime, true))
+        return;
+    runtime.picture_retirement_frame_seen = true;
+    runtime.picture_retirement_frame = frame;
+    runtime.picture_retirement_tick = now;
+    auto& queue = runtime.retired_pictures;
+    for (std::size_t i = 0u; i < queue.size();) {
+        if (!flush && --queue[i].frames_remaining != 0u) {
+            ++i;
+            continue;
+        }
+        std::pair<GameUiRuntime*, GameUiRuntime::RetiredPicture> item{&runtime, queue[i]};
+        queue[i] = queue.back();
+        queue.pop_back();
+        if (invoke_guarded(retire_picture_thunk, &item).faulted) {
+            runtime.map_row_picture_release_failed.store(true, std::memory_order_release);
+            disable_pictures(runtime, "game ui: retired picture release faulted");
+        }
+    }
+    if (!call_lock(runtime, false))
+        disable_pictures(runtime, "game ui: retired picture unlock faulted");
+}
+} // namespace
+
 void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
 {
+    drain_retired_pictures(runtime, false);
     phone_sync_save_session(runtime);
     // A real game script is running, so LMB's startup integrity checks are over.
     if (!native_relays_armed()) {
@@ -26947,6 +27096,12 @@ void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
         return;
     }
     drain_map_row_picture_releases(runtime);
+    drain_retired_pictures(runtime, true);
+    {
+        std::lock_guard<std::mutex> retirement(runtime.picture_retirement_mutex);
+        if (!runtime.retired_pictures.empty())
+            return;
+    }
     if (!texture_sets_clear || runtime.phone_notifications_live.load() ||
         runtime.map_row_has_pending_releases.load(std::memory_order_acquire))
         return;
@@ -26958,11 +27113,17 @@ void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
 bool game_ui_release_on_game_thread(GameUiRuntime& runtime, std::chrono::milliseconds wait) noexcept
 {
     const auto all_given_back = [&runtime] {
-        return !runtime.texture_set_release_failed.load(std::memory_order_acquire) &&
+        std::lock_guard<std::mutex> retirement(runtime.picture_retirement_mutex);
+        return runtime.retired_pictures.empty() &&
+               !runtime.texture_set_release_failed.load(std::memory_order_acquire) &&
                !runtime.map_row_picture_release_failed.load(std::memory_order_acquire);
     };
     runtime.texture_sets_closing.store(true, std::memory_order_release); // no new holds
     bool any = runtime.phone_resources_live.load() || runtime.phone_notifications_live.load();
+    {
+        std::lock_guard<std::mutex> guard(runtime.picture_retirement_mutex);
+        any = any || !runtime.retired_pictures.empty();
+    }
     {
         std::lock_guard<std::mutex> guard(runtime.texture_set_mutex);
         for (const auto& held : runtime.texture_sets)
@@ -27015,6 +27176,7 @@ void game_ui_shutdown(GameUiRuntime& runtime) noexcept
         std::lock_guard<std::mutex> guard(runtime.picture_write_mutex);
         runtime.picture_ready.store(false, std::memory_order_release);
     }
+    drain_retired_pictures(runtime, true);
     game_ui_set_prompt_stack_ready(runtime, false);
     stop_opened_poller(runtime);
     join_game_atlas(runtime.game_atlas);
@@ -27593,6 +27755,7 @@ bool init_game_ui(
         refresh_game_ui_status(runtime);
         return false;
     }
+    drain_retired_pictures(runtime, true);
     release_texture_sets(runtime); // holds from an earlier init, with its calls
     runtime.game = {};
     runtime.phone_messages = {};
