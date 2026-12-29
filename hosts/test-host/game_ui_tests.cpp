@@ -5,6 +5,7 @@
 #include "gfx_test_files.hpp"
 
 #include <vise/core_config.hpp>
+#include <vise/save_blob.hpp>
 #include <vise/game_input_pad.hpp>
 #include <vise/game_ui_runtime.hpp>
 #include <vise/text_messages.hpp>
@@ -14247,6 +14248,40 @@ bool test_phone_home_gc_relocation_and_tagged_headers()
     g_fake.phone_bound_object = home_old;
     game_ui_phone_unregister_object(unreg_cell, nullptr);
     CHECK(runtime.phone_home.load() == reinterpret_cast<uint64_t>(home_old) + 8u);
+
+    // #581: a load destroys the VM Home without its unregister callback.
+    // Repeat the same save read: blob de-duplication must not hide a boundary.
+    for (int load = 0; load < 2; ++load) {
+        CHECK(api->phone_is_open(api->ctx, &open_now) == VISE_OK && open_now == 1);
+        CHECK(api->phone_overlay_set(api->ctx, 77u, 1, "test") == VISE_OK);
+        save_blob_state::read_begins();
+        save_blob_state::read_aborted();
+        CHECK(api->phone_is_open(api->ctx, &open_now) == VISE_OK && open_now == 0);
+        screen_state.size = sizeof(screen_state);
+        CHECK(api->phone_screen_state(api->ctx, &screen_state) == VISE_OK);
+        CHECK(!screen_state.home_active && !screen_state.native_overlay_busy);
+        CHECK(!runtime.phone_nav_paused.load());
+        CHECK(runtime.phone_apps[0].active && runtime.phone_apps[0].id == app_id);
+        g_fake.phone_bound_object = home_old;
+        uint64_t fresh_args[2] = {kHomeName, reinterpret_cast<uint64_t>(home_old)};
+        void* fresh_cell[1] = {fresh_args};
+        game_ui_phone_register_object(fresh_cell, nullptr);
+        CHECK(api->phone_is_open(api->ctx, &open_now) == VISE_OK && open_now == 1);
+    }
+    // A reused VM address registered before the first query belongs to the
+    // new session and must survive that query, with the old overlay gone.
+    CHECK(api->phone_overlay_set(api->ctx, 77u, 1, "old") == VISE_OK);
+    save_blob_state::read_begins();
+    save_blob_state::read_aborted();
+    uint64_t reused_args[2] = {kHomeName, reinterpret_cast<uint64_t>(home_old)};
+    void* reused_cell[1] = {reused_args};
+    game_ui_phone_register_object(reused_cell, nullptr);
+    CHECK(api->phone_is_open(api->ctx, &open_now) == VISE_OK && open_now == 1);
+    CHECK(api->phone_screen_state(api->ctx, &screen_state) == VISE_OK);
+    CHECK(!screen_state.native_overlay_busy);
+    (void)save_blob_state::reset_for_new_game();
+    game_ui_game_thread_tick(runtime);
+    CHECK(api->phone_is_open(api->ctx, &open_now) == VISE_OK && open_now == 0);
 
     // 6) Its own unregister still closes it, also once nothing is bound any more.
     g_fake.phone_bound_object = nullptr;

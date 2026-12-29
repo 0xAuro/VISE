@@ -7535,6 +7535,7 @@ void phone_lifecycle_reset(GameUiRuntime& runtime) noexcept
 {
     std::lock_guard<std::mutex> guard(runtime.phone_lifecycle_mutex);
     runtime.phone_lifecycle = {};
+    runtime.phone_save_epoch = save_blob_session_epoch();
 }
 
 uint64_t phone_now_ms() noexcept;
@@ -7588,14 +7589,18 @@ void snapshot_phone_sms_for_launcher(GameUiRuntime& runtime) noexcept
     }
 }
 
+void phone_sync_save_session(GameUiRuntime& runtime) noexcept;
+
 uint64_t phone_lifecycle_on_home_register(GameUiRuntime& runtime, uint64_t home) noexcept
 {
+    phone_sync_save_session(runtime);
     if (home != 0u && runtime.phone_home.load(std::memory_order_acquire) == 0u &&
         runtime.phone_notifications_live.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> phone_guard(runtime.phone_mutex);
         snapshot_phone_sms_for_launcher(runtime);
     }
     std::lock_guard<std::mutex> guard(runtime.phone_lifecycle_mutex);
+    runtime.phone_save_epoch = save_blob_session_epoch();
     const uint64_t previous = runtime.phone_home.exchange(home, std::memory_order_acq_rel);
     if (previous != home) {
         runtime.phone_home_bound_seen.store(false, std::memory_order_release);
@@ -7619,6 +7624,39 @@ void phone_lifecycle_on_home_unregister(GameUiRuntime& runtime) noexcept
     phone_lifecycle_clear_overlay_locked(lc);
     phone_lifecycle_clear_focus_locked(lc);
     ++lc.home_change_generation;
+}
+
+// Save loading can destroy Home without UnregisterObject. Never walk that old
+// VM heap; invalidate its lifecycle using the save boundary published by the IO
+// thread. Registration stamps the epoch so a new Home is not cleared later.
+void phone_sync_save_session(GameUiRuntime& runtime) noexcept
+{
+    if (runtime.phone_save_epoch.load(std::memory_order_acquire) == save_blob_session_epoch())
+        return;
+    std::scoped_lock guard(runtime.phone_lifecycle_mutex, runtime.phone_nav_hold_mutex,
+                           runtime.phone_mutex);
+    const auto epoch = save_blob_session_epoch();
+    if (runtime.phone_save_epoch == epoch)
+        return;
+    runtime.phone_save_epoch = epoch;
+    runtime.phone_home.store(0u, std::memory_order_release);
+    runtime.phone_home_bound_seen.store(false, std::memory_order_release);
+    runtime.phone_home_session.fetch_add(1u, std::memory_order_acq_rel);
+    runtime.phone_fill_active.store(false, std::memory_order_release);
+    phone_lifecycle_clear_overlay_locked(runtime.phone_lifecycle);
+    phone_lifecycle_clear_focus_locked(runtime.phone_lifecycle);
+    ++runtime.phone_lifecycle.home_change_generation;
+    runtime.phone_nav_paused.store(false, std::memory_order_release);
+    runtime.phone_nav_paused_home.store(0u, std::memory_order_release);
+    runtime.phone_nav_paused_app.store(0u, std::memory_order_release);
+    runtime.phone_column_turn.store(0u, std::memory_order_release);
+    runtime.phone_focus = {};
+    runtime.phone_accept = {};
+    runtime.phone_pages = {};
+    for (auto& app : runtime.phone_apps) {
+        app.added = false;
+        app.pending_launches = 0u;
+    }
 }
 
 std::atomic<bool> g_phone_text_fill_logged{false};
@@ -15047,6 +15085,7 @@ vise_status_t VISE_CALL api_phone_is_open(void* ctx, int32_t* out_open) noexcept
     auto* const runtime = static_cast<GameUiRuntime*>(ctx);
     if (!runtime || !out_open)
         return VISE_ERR_INVALID_ARG;
+    phone_sync_save_session(*runtime);
     *out_open = (runtime->phone_home.load(std::memory_order_acquire) != 0u) ? 1 : 0;
     return VISE_OK;
 }
@@ -15058,6 +15097,7 @@ vise_status_t VISE_CALL api_phone_screen_state(
     if (!runtime || !out_state || out_state->size < sizeof(vise_gameui_phone_state_v1))
         return VISE_ERR_INVALID_ARG;
 
+    phone_sync_save_session(*runtime);
     vise_gameui_phone_state_v1 snap{};
     snap.size = static_cast<uint32_t>(sizeof(vise_gameui_phone_state_v1));
     {
@@ -26836,6 +26876,7 @@ void observe_prompt_stack(GameUiRuntime& runtime) noexcept
 
 void game_ui_game_thread_tick(GameUiRuntime& runtime) noexcept
 {
+    phone_sync_save_session(runtime);
     // A real game script is running, so LMB's startup integrity checks are over.
     if (!native_relays_armed()) {
         std::size_t armed = 0u;

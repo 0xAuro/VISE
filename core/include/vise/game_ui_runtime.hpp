@@ -763,6 +763,7 @@ struct GameUiRuntime {
     // The script class layout survives home recreation; reset when hooks/runtime reset.
     std::atomic<uint64_t> phone_grid_offset{0x28u};
     std::atomic<bool> phone_grid_offset_locked{false};
+    std::atomic<uint64_t> phone_save_epoch{0u};
     std::atomic<uint64_t> phone_contacts_obj{0u};
     std::atomic<uint64_t> phone_messenger_obj{0u};
     std::atomic<uint32_t> phone_messenger_focused_conv{0u};

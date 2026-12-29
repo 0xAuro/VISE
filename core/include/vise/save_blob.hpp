@@ -106,6 +106,9 @@ std::uint64_t save_blob_title_function_polls() noexcept;
 
 bool save_blob_installed() noexcept;
 
+// Monotonic session boundary, including repeated reads of the same save.
+std::uint64_t save_blob_session_epoch() noexcept;
+
 // Number of accepted asynchronous submissions containing the game's story data.
 std::uint64_t save_blob_story_write_count() noexcept;
 
