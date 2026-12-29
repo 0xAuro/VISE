@@ -7,7 +7,10 @@ mod mrf;
 mod pose;
 mod zcd;
 
-pub use mrf::{inspect_mrf, inspect_mrf_details, MrfInspectDetails, MrfMachineInspect};
+pub use mrf::{
+    inspect_mrf, inspect_mrf_details, mrf_node_type_name, MrfConditionInspect, MrfInspectDetails,
+    MrfMachineInspect, MrfNodeInspect, MrfTransitionInspect,
+};
 pub use pose::{build_fk_pose_luau, build_fk_pose_luau_checked};
 pub use zcd::{inspect_zcd, ClipDetail, ClipInspect};
 

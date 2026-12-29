@@ -123,6 +123,14 @@ pub struct AnimStateDto {
     pub easing: String,
     pub pose_scale: f64,
     pub duration: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_info: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -402,29 +410,185 @@ pub fn studio_inspect_local_zcd(path: String) -> Result<ZcdInspectDto, String> {
     let (name, bytes) = local_bytes(&path, "zcd")?;
     zcd_dto(name, &bytes)
 }
-// Same small, verified name vocabulary as scripts/stream-anim/mrf_v19.py.
+// Clean-room MIT vocabulary of standard RAGE MoVE v19 / game animation terms.
+static MRF_VOCAB: OnceLock<HashMap<u32, &'static str>> = OnceLock::new();
+
+fn mrf_vocab() -> &'static HashMap<u32, &'static str> {
+    MRF_VOCAB.get_or_init(|| {
+        const TERMS: &[&str] = &[
+            // Core MoVE node & structure names
+            "StateMachine", "MotionTree", "Root", "Main", "Network", "Default", "Base", "Master",
+            "State", "Clip", "Blend", "Blend2", "BlendN", "Add", "Add2", "AddN", "Merge",
+            "Merge2", "MergeN", "Filter", "Expression", "Extrapolate", "Capture", "JointLimit",
+            "Mirror", "Pose", "Tail", "Output", "Input", "Frame", "Identity", "Invalid", "Proxy",
+            "Reference", "Subnetwork", "Operator", "Parameter", "ClipSet", "Anim", "Animation",
+            "Motion", "Transition", "Custom", "Generic", "Single", "Fallback", "Empty", "None",
+            // Lifecycle / flow states
+            "Entry", "Enter", "Exit", "Intro", "Outro", "Idle", "Loop", "Start", "Stop", "Begin",
+            "End", "Init", "Active", "Inactive", "On", "Off", "Open", "Close", "Opening",
+            "Closing", "Opened", "Closed", "Ready", "Finish", "Finished", "Complete", "Cancel",
+            "Abort", "Reset", "Pause", "Resume", "Interrupt", "Interruptible", "OneShot",
+            "Primary", "Secondary", "Tertiary", "UpperBody", "LowerBody", "FullBody", "Additive",
+            "Override", "Overlay", "Layer", "Retarget", "PreRender",
+            // Locomotion & traversal
+            "Locomotion", "Stand", "Standing", "Walk", "Walking", "Run", "Running", "Sprint",
+            "Sprinting", "Crouch", "Crouching", "Prone", "Move", "Moving", "Strafe", "Turn",
+            "Turning", "Pivot", "Align", "Facing", "Jump", "Jumping", "TakeOff", "InAir", "Air",
+            "Fall", "Falling", "Land", "Landing", "Climb", "Climbing", "Vault", "Mantle", "Swim",
+            "Swimming", "Dive", "Diving", "Parachute", "Freefall", "Glide", "Deploy", "Slide",
+            "Ragdoll", "Balance", "Stumble", "Recover", "Relax", "Grab", "Look", "Burning",
+            "Left", "Right", "Up", "Down", "Forward", "Backward", "Front", "Back",
+            // Weapons & combat
+            "Weapon", "Aim", "Aiming", "Fire", "Firing", "Shoot", "Shooting", "Reload",
+            "Reloading", "Equip", "Unequip", "Holster", "Hold", "Melee", "Throw", "Cover",
+            "BlindFire", "Peek", "Scope", "Zoom", "Recoil", "Bolt", "Pump", "Cock", "DryFire",
+            "Chamber", "Ammo", "ClipEmpty", "HasWeapon", "IsAiming", "IsFiring", "IsReloading",
+            // Vehicles & seats
+            "Vehicle", "Object", "Ped", "Seat", "Sit", "Sitting", "Drive", "Driving", "Driver",
+            "Passenger", "Turret", "Door", "Steer", "Steering", "Lean", "Accelerate", "Brake",
+            "Reverse", "Gear", "Shift", "Horn", "Shuffle", "Jack", "Bail", "Eject",
+            // Facial & gestures
+            "Facial", "Viseme", "Mood", "Blink", "Talk", "Talking", "Speak", "Gesture", "Wave",
+            "Salute", "Point", "React", "Reaction", "Pain", "Death", "Dead", "Injured",
+            // Signals / parameters
+            "Request", "Flag", "Event", "Bool", "Float", "Int", "Hash", "Speed", "Rate", "Phase",
+            "Weight", "Direction", "Heading", "Pitch", "Yaw", "Roll", "Time", "Duration",
+            "BlendIn", "BlendOut", "ExitTime", "ClipFinished", "AnimFinished", "Looped",
+            "IsMoving", "IsCrouching", "IsSprinting", "IsJumping", "IsFalling", "IsInWater",
+            "IsInVehicle", "IsDead", "IsRagdoll", "OnGround", "Sprinkler", "Spray", "Spraying",
+            // VISE smoke identifiers
+            "vise_anim_smoke", "static_pose", "wave_test",
+        ];
+        let mut map = HashMap::with_capacity(TERMS.len());
+        for &term in TERMS {
+            map.entry(vise_hash::joaat32(term)).or_insert(term);
+        }
+        map
+    })
+}
+
 fn known_mrf_name(hash: u32) -> Option<&'static str> {
-    const WORDS: &str = "statemachine motiontree outro intro idle ragdoll additive aim input motion transition loop retarget facial vise_anim_smoke static_pose wave_test wave clip filter blend expression tail pose request flag event bool float default base root upperbody lowerbody oneshot mirror identity proxy reference frame operator merge subnetwork custom invalid parameter clipset animation locomotion prerender viseme weapon object ped vehicle steering jump fall strafe burning balance stumble recover relax grab look generic single align facing exit";
-    WORDS
-        .split_whitespace()
-        .find(|s| vise_hash::joaat32(s) == hash)
+    mrf_vocab().get(&hash).copied()
 }
-fn mrf_label(hash: u32) -> String {
-    known_mrf_name(hash)
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("0x{hash:08x}"))
+
+fn mrf_label(hash: u32, extra: &HashMap<u32, String>) -> String {
+    if let Some(name) = known_mrf_name(hash) {
+        return name.to_string();
+    }
+    if let Some(name) = extra.get(&hash) {
+        return name.clone();
+    }
+    format!("0x{hash:08x}")
 }
+
+fn ensure_signal(graph: &mut AnimGraphDto, name: &str, kind: &str) {
+    if graph.signals.iter().any(|s| s.name == name) {
+        return;
+    }
+    graph.signals.push(AnimSignalDto {
+        name: name.to_string(),
+        kind: kind.to_string(),
+        default_value: match kind {
+            "bool" => json!(false),
+            "event" => Value::Null,
+            _ => json!(0),
+        },
+        min: Some(0.0),
+        max: Some(1.0),
+    });
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn layout_graph(graph: &mut AnimGraphDto) {
+    let n = graph.states.len();
+    if n == 0 {
+        return;
+    }
+    let idx_by_id: HashMap<String, usize> = graph
+        .states
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.clone(), i))
+        .collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for t in &graph.transitions {
+        if let (Some(&u), Some(&v)) = (idx_by_id.get(&t.from), idx_by_id.get(&t.to)) {
+            if u != v && !adj[u].contains(&v) {
+                adj[u].push(v);
+            }
+        }
+    }
+    let mut depth: Vec<Option<usize>> = vec![None; n];
+    let mut q = std::collections::VecDeque::new();
+    let root = idx_by_id.get(&graph.default_state).copied().unwrap_or(0);
+    depth[root] = Some(0);
+    q.push_back(root);
+    while let Some(u) = q.pop_front() {
+        let d = depth[u].unwrap_or(0);
+        for &v in &adj[u] {
+            if depth[v].is_none() {
+                depth[v] = Some(d + 1);
+                q.push_back(v);
+            }
+        }
+    }
+    // Group disconnected components cleanly to the right or below.
+    let mut next_comp_col = depth.iter().flatten().copied().max().unwrap_or(0) + 1;
+    for start in 0..n {
+        if depth[start].is_some() {
+            continue;
+        }
+        depth[start] = Some(next_comp_col);
+        q.push_back(start);
+        let mut max_d = next_comp_col;
+        while let Some(u) = q.pop_front() {
+            let d = depth[u].unwrap_or(next_comp_col);
+            max_d = max_d.max(d);
+            for &v in &adj[u] {
+                if depth[v].is_none() {
+                    depth[v] = Some(d + 1);
+                    q.push_back(v);
+                }
+            }
+        }
+        next_comp_col = max_d + 1;
+    }
+
+    let mut cols: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, d) in depth.iter().enumerate() {
+        cols.entry(d.unwrap_or(0)).or_default().push(i);
+    }
+    let max_rows = cols.values().map(Vec::len).max().unwrap_or(1);
+    let row_gap = 156.0;
+    let col_gap = 330.0;
+    let total_h = (max_rows.saturating_sub(1)) as f64 * row_gap;
+    for (col, indices) in cols {
+        let col_h = (indices.len().saturating_sub(1)) as f64 * row_gap;
+        let y0 = 80.0 + (total_h - col_h) * 0.5;
+        for (row, idx) in indices.into_iter().enumerate() {
+            graph.states[idx].x = 70.0 + col as f64 * col_gap;
+            graph.states[idx].y = (y0 + row as f64 * row_gap).round();
+        }
+    }
+}
+
 fn mrf_dto(name: String, bytes: &[u8], dict_name: Option<String>) -> Result<MrfInspectDto, String> {
     let parsed = vise_clip::inspect_mrf_details(bytes, &name).map_err(|e| e.to_string())?;
+    let stem = Path::new(&name)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let mut extra_names: HashMap<u32, String> = HashMap::new();
+    if !stem.is_empty() {
+        extra_names.insert(vise_hash::joaat32(&stem), stem.clone());
+    }
     let graph_name = known_mrf_name(parsed.name_hash)
         .map(str::to_string)
-        .unwrap_or_else(|| {
-            Path::new(&name)
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        });
+        .unwrap_or_else(|| stem.clone());
     let dict = dict_name
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| graph_name.clone());
@@ -435,6 +599,7 @@ fn mrf_dto(name: String, bytes: &[u8], dict_name: Option<String>) -> Result<MrfI
         states: Vec::new(),
         transitions: Vec::new(),
     };
+    // 1. Typed signal definitions (countC)
     for (hash, raw_kind) in &parsed.signals {
         let kind = match raw_kind {
             0 => "bool",
@@ -444,64 +609,315 @@ fn mrf_dto(name: String, bytes: &[u8], dict_name: Option<String>) -> Result<MrfI
             7 => "event",
             _ => continue,
         };
-        graph.signals.push(AnimSignalDto {
-            name: mrf_label(*hash),
-            kind: kind.into(),
-            default_value: match kind {
-                "bool" => json!(false),
-                "event" => Value::Null,
-                _ => json!(0),
-            },
-            min: Some(0.0),
-            max: Some(1.0),
-        });
+        let sig_name = mrf_label(*hash, &extra_names);
+        ensure_signal(&mut graph, &sig_name, kind);
     }
-    // Reference scaffold uses the primary machine; additional machines are counted
-    // in the report rather than flattened into transitions with conflicting IDs.
-    if let Some(machine) = parsed.machines.first() {
-        let mut seen = HashSet::new();
-        for hash in &machine.states {
-            if !seen.insert(*hash) {
+    // 2. Request triggers (arrA) and bool flags (arrB)
+    for &hash in &parsed.requests {
+        let sig_name = mrf_label(hash, &extra_names);
+        ensure_signal(&mut graph, &sig_name, "event");
+    }
+    for &hash in &parsed.flags {
+        let sig_name = mrf_label(hash, &extra_names);
+        ensure_signal(&mut graph, &sig_name, "bool");
+    }
+
+    let has_pointer_transitions = !parsed.transitions.is_empty();
+    let node_by_off: HashMap<usize, &vise_clip::MrfNodeInspect> =
+        parsed.nodes.iter().map(|n| (n.offset, n)).collect();
+    let initial_offsets: HashSet<usize> = parsed
+        .machines
+        .iter()
+        .filter_map(|m| m.initial_offset)
+        .collect();
+    let trans_offsets: HashSet<usize> = parsed
+        .transitions
+        .iter()
+        .flat_map(|t| [t.from_offset, t.to_offset])
+        .collect();
+
+    if !parsed.nodes.is_empty() && (!parsed.machines.is_empty() || has_pointer_transitions) {
+        // Determine which structured nodes to display on the canvas:
+        // - Always include every state (type 0x16) that is a child of a machine or participates in a transition.
+        // - Include StateMachine / InlineStateMachine nodes that participate in transitions or serve as sub-machines.
+        // - Skip a trivial root MotionTree wrapper at offset 0 if it has no transitions and just wraps a single StateMachine.
+        let skip_root_wrapper = parsed.nodes.first().is_some_and(|root| {
+            root.offset == 0
+                && root.type_id == 0x16
+                && root.child_offsets.len() == 1
+                && !trans_offsets.contains(&0)
+                && node_by_off
+                    .get(&root.child_offsets[0])
+                    .is_some_and(|c| matches!(c.type_id, 1 | 3))
+        });
+
+        let mut offset_to_id: HashMap<usize, String> = HashMap::new();
+        let mut used_ids: HashSet<String> = HashSet::new();
+        let primary_init_off = parsed
+            .machines
+            .first()
+            .and_then(|m| m.initial_offset);
+
+        // First pass: assign clean unique IDs to included nodes.
+        let mut included: Vec<&vise_clip::MrfNodeInspect> = Vec::new();
+        for node in &parsed.nodes {
+            if skip_root_wrapper && node.offset == 0 {
                 continue;
             }
-            let i = graph.states.len();
-            let id = mrf_label(*hash);
+            // Skip a top-level StateMachine wrapper if it has 0 transitions of its own
+            // and is purely a container for its child states (e.g., sprinkler.mrf root SM).
+            let is_top_sm_wrapper = matches!(node.type_id, 1 | 3)
+                && !trans_offsets.contains(&node.offset)
+                && (node.parent_offset.is_none() || (skip_root_wrapper && node.parent_offset == Some(0)))
+                && !node.child_offsets.is_empty();
+            if is_top_sm_wrapper {
+                continue;
+            }
+            included.push(node);
+        }
+        // Fallback if everything was filtered out (e.g., 0-child machine).
+        if included.is_empty() {
+            included.extend(parsed.nodes.iter());
+        }
+
+        for node in &included {
+            let base = mrf_label(node.name_hash, &extra_names);
+            let id = if used_ids.insert(base.clone()) {
+                base.clone()
+            } else {
+                let mut k = 2usize;
+                loop {
+                    let cand = format!("{base}_{k}");
+                    if used_ids.insert(cand.clone()) {
+                        break cand;
+                    }
+                    k += 1;
+                }
+            };
+            offset_to_id.insert(node.offset, id);
+        }
+
+        for node in &included {
+            let id = offset_to_id[&node.offset].clone();
+            let label = mrf_label(node.name_hash, &extra_names);
+            let is_entry = primary_init_off == Some(node.offset)
+                || (primary_init_off.is_none() && initial_offsets.contains(&node.offset));
+            let node_kind = if is_entry {
+                "entry"
+            } else if matches!(node.type_id, 1 | 3) {
+                if node.parent_offset.is_some() {
+                    "submachine"
+                } else {
+                    "statemachine"
+                }
+            } else if node.type_name == "MotionTree" {
+                "motiontree"
+            } else {
+                "state"
+            };
+            let leaf_info = node.leaf_type_name.map(|kind| {
+                if let Some(lh) = node.leaf_name_hash {
+                    format!("{kind} · {}", mrf_label(lh, &extra_names))
+                } else {
+                    kind.to_string()
+                }
+            }).or_else(|| {
+                if matches!(node.type_id, 1 | 3) {
+                    Some(format!("{} · {} states", node.type_name, node.child_offsets.len()))
+                } else if !node.record_hashes.is_empty() {
+                    Some(format!("{} records", node.record_hashes.len()))
+                } else {
+                    None
+                }
+            });
+            let parent_id = node
+                .parent_offset
+                .and_then(|po| offset_to_id.get(&po).cloned());
             graph.states.push(AnimStateDto {
                 id: id.clone(),
-                label: id.clone(),
-                clip: id,
+                label,
+                clip: node
+                    .leaf_name_hash
+                    .map(|h| mrf_label(h, &extra_names))
+                    .unwrap_or_else(|| id.clone()),
                 dict: dict.clone(),
-                x: (90 + (i % 4) * 280) as f64,
-                y: (150 + (i / 4) * 180) as f64,
+                x: 80.0,
+                y: 120.0,
                 speed: 1.0,
-                loop_clip: *hash == machine.initial_state,
+                loop_clip: is_entry,
                 upper_body: false,
-                secondary: false,
+                secondary: node.type_id == 3,
                 blend_in: 0.25,
                 blend_out: 0.25,
                 easing: "linear".into(),
                 pose_scale: 1.0,
                 duration: 1.0,
+                node_kind: Some(node_kind.to_string()),
+                leaf_info,
+                raw_hash: Some(format!("0x{:08x}", node.name_hash)),
+                parent_id,
             });
         }
-        graph.default_state = mrf_label(machine.initial_state);
-        let mut pending = None;
-        let mut edges = HashSet::new();
-        for hash in &machine.transition_words {
-            if machine.states.contains(hash) && *hash != machine.initial_state {
-                pending = Some(*hash);
+
+        graph.default_state = primary_init_off
+            .and_then(|o| offset_to_id.get(&o).cloned())
+            .or_else(|| graph.states.first().map(|s| s.id.clone()))
+            .unwrap_or_default();
+
+        // Add all real decoded pointer transitions.
+        let mut seen_edges: HashSet<(String, String, String)> = HashSet::new();
+        for tr in &parsed.transitions {
+            let (Some(from_id), Some(to_id)) = (
+                offset_to_id.get(&tr.from_offset).cloned(),
+                offset_to_id.get(&tr.to_offset).cloned(),
+            ) else {
                 continue;
+            };
+            let mut event = String::new();
+            let mut guards = Vec::new();
+            let mut exit_time = None;
+            for cond in &tr.conditions {
+                let sig = if cond.signal_hash != 0 {
+                    mrf_label(cond.signal_hash, &extra_names)
+                } else {
+                    String::new()
+                };
+                match cond.kind_id {
+                    2 | 4 => {
+                        if !sig.is_empty() {
+                            ensure_signal(&mut graph, &sig, "event");
+                            if event.is_empty() {
+                                event = sig;
+                            } else {
+                                guards.push(AnimGuardDto {
+                                    signal: sig,
+                                    op: "==".into(),
+                                    value: json!(true),
+                                });
+                            }
+                        }
+                    }
+                    3 => {
+                        if !sig.is_empty() {
+                            ensure_signal(&mut graph, &sig, "bool");
+                            guards.push(AnimGuardDto {
+                                signal: sig,
+                                op: "==".into(),
+                                value: json!(cond.flags == 0),
+                            });
+                        }
+                    }
+                    0 => {
+                        if !sig.is_empty() {
+                            ensure_signal(&mut graph, &sig, "float");
+                            if let Some(lo) = cond.float_a {
+                                guards.push(AnimGuardDto {
+                                    signal: sig.clone(),
+                                    op: ">=".into(),
+                                    value: json!(round3(lo as f64)),
+                                });
+                            }
+                            if let Some(hi) = cond.float_b {
+                                guards.push(AnimGuardDto {
+                                    signal: sig,
+                                    op: "<=".into(),
+                                    value: json!(round3(hi as f64)),
+                                });
+                            }
+                        }
+                    }
+                    1 => {
+                        if !sig.is_empty() {
+                            ensure_signal(&mut graph, &sig, "float");
+                            if let Some(hi) = cond.float_b {
+                                guards.push(AnimGuardDto {
+                                    signal: sig,
+                                    op: ">".into(),
+                                    value: json!(round3(hi as f64)),
+                                });
+                            }
+                        }
+                    }
+                    5..=8 => {
+                        if !sig.is_empty() {
+                            ensure_signal(&mut graph, &sig, "float");
+                            let op = match cond.kind_id {
+                                5 => ">",
+                                6 => ">=",
+                                7 => "<",
+                                _ => "<=",
+                            };
+                            guards.push(AnimGuardDto {
+                                signal: sig,
+                                op: op.into(),
+                                value: json!(round3(cond.float_a.unwrap_or(0.0) as f64)),
+                            });
+                        }
+                    }
+                    9 | 10 => {
+                        if !sig.is_empty() {
+                            ensure_signal(&mut graph, &sig, "int");
+                            guards.push(AnimGuardDto {
+                                signal: sig,
+                                op: if cond.kind_id == 9 { "==" } else { "!=" }.into(),
+                                value: json!(cond.int_val.unwrap_or(0)),
+                            });
+                        }
+                    }
+                    12 => {
+                        if let Some(v) = cond.float_a {
+                            exit_time = Some(round3((v as f64).clamp(0.0, 1.0)));
+                        }
+                    }
+                    14 => {
+                        if !sig.is_empty() {
+                            ensure_signal(&mut graph, &sig, "event");
+                            if event.is_empty() {
+                                event = sig;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
-            if parsed.signals.iter().any(|(h, _)| h == hash) {
-                if let Some(target) = pending.take() {
-                    if edges.insert((target, *hash)) {
+            let dedup_key = (
+                from_id.clone(),
+                to_id.clone(),
+                format!("{event}|{}", guards.len()),
+            );
+            if seen_edges.insert(dedup_key) {
+                graph.transitions.push(AnimTransitionDto {
+                    id: format!("t{}", graph.transitions.len() + 1),
+                    from: from_id,
+                    to: to_id,
+                    event,
+                    guards,
+                    blend_time: round3((tr.blend_time as f64).clamp(0.0, 5.0)),
+                    priority: 0.0,
+                    exit_time,
+                    interruptible: true,
+                });
+            }
+        }
+
+        // Connect parent sub-machines to their initial child state if both are on the canvas
+        // and no direct edge already links them, so sub-machine entry is visible.
+        for sm in &parsed.machines {
+            if let (Some(sm_id), Some(init_off)) = (offset_to_id.get(&sm.offset), sm.initial_offset) {
+                if let Some(init_id) = offset_to_id.get(&init_off) {
+                    if sm_id != init_id
+                        && !graph
+                            .transitions
+                            .iter()
+                            .any(|t| t.from == *sm_id && t.to == *init_id)
+                    {
                         graph.transitions.push(AnimTransitionDto {
                             id: format!("t{}", graph.transitions.len() + 1),
-                            from: graph.default_state.clone(),
-                            to: mrf_label(target),
-                            event: mrf_label(*hash),
+                            from: sm_id.clone(),
+                            to: init_id.clone(),
+                            event: String::new(),
                             guards: Vec::new(),
-                            blend_time: 0.25,
+                            blend_time: 0.0,
                             priority: 0.0,
                             exit_time: None,
                             interruptible: true,
@@ -510,50 +926,79 @@ fn mrf_dto(name: String, bytes: &[u8], dict_name: Option<String>) -> Result<MrfI
                 }
             }
         }
-    } else {
-        // Blend-tree / container-only MoVE network (0 state machines): render decoded
-        // container nodes so clicking any .mrf always populates the canvas.
-        let mut seen = HashSet::new();
-        for node in parsed.graph.nodes.iter().filter(|n| n.kind == "state") {
-            let label = node
-                .id
-                .strip_prefix("0x")
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                .map(mrf_label)
-                .unwrap_or_else(|| node.label.clone());
-            if !seen.insert(label.clone()) {
-                continue;
+
+        // Legacy synthetic fallback (for smoke tests using old flat transition_words layout).
+        if graph.transitions.is_empty() {
+            if let Some(machine) = parsed.machines.first() {
+                let mut pending = None;
+                let mut edges = HashSet::new();
+                for hash in &machine.transition_words {
+                    if machine.states.contains(hash) && *hash != machine.initial_state {
+                        pending = Some(*hash);
+                        continue;
+                    }
+                    if parsed.signals.iter().any(|(h, _)| h == hash)
+                        || parsed.requests.contains(hash)
+                    {
+                        if let Some(target) = pending.take() {
+                            if edges.insert((target, *hash)) {
+                                graph.transitions.push(AnimTransitionDto {
+                                    id: format!("t{}", graph.transitions.len() + 1),
+                                    from: graph.default_state.clone(),
+                                    to: mrf_label(target, &extra_names),
+                                    event: mrf_label(*hash, &extra_names),
+                                    guards: Vec::new(),
+                                    blend_time: 0.25,
+                                    priority: 0.0,
+                                    exit_time: None,
+                                    interruptible: true,
+                                });
+                            }
+                        }
+                    }
+                }
             }
-            let i = graph.states.len();
-            graph.states.push(AnimStateDto {
-                id: label.clone(),
-                label: label.clone(),
-                clip: label,
-                dict: dict.clone(),
-                x: (90 + (i % 4) * 280) as f64,
-                y: (150 + (i / 4) * 180) as f64,
-                speed: 1.0,
-                loop_clip: i == 0,
-                upper_body: false,
-                secondary: false,
-                blend_in: 0.25,
-                blend_out: 0.25,
-                easing: "linear".into(),
-                pose_scale: 1.0,
-                duration: 1.0,
-            });
         }
-        if graph.states.is_empty() && parsed.node_count > 0 {
-            let root_id = graph.name.clone();
+    } else if !parsed.nodes.is_empty() {
+        // Pure MotionTree / blend-tree MoVE network (0 state machines):
+        // render root MotionTree, its decoded leaf motion node, and record bindings.
+        let mut used_ids: HashSet<String> = HashSet::new();
+        let alloc_id = |base: String, used: &mut HashSet<String>| -> String {
+            if used.insert(base.clone()) {
+                return base;
+            }
+            let mut k = 2usize;
+            loop {
+                let cand = format!("{base}_{k}");
+                if used.insert(cand.clone()) {
+                    return cand;
+                }
+                k += 1;
+            }
+        };
+        for node in &parsed.nodes {
+            let label = mrf_label(node.name_hash, &extra_names);
+            let root_id = alloc_id(label.clone(), &mut used_ids);
+            let is_first = graph.states.is_empty();
+            let leaf_info = node.leaf_type_name.map(|kind| {
+                if let Some(lh) = node.leaf_name_hash {
+                    format!("{kind} · {}", mrf_label(lh, &extra_names))
+                } else {
+                    kind.to_string()
+                }
+            });
             graph.states.push(AnimStateDto {
                 id: root_id.clone(),
-                label: root_id.clone(),
-                clip: root_id,
+                label,
+                clip: node
+                    .leaf_name_hash
+                    .map(|h| mrf_label(h, &extra_names))
+                    .unwrap_or_else(|| root_id.clone()),
                 dict: dict.clone(),
-                x: 120.0,
-                y: 160.0,
+                x: 80.0,
+                y: 120.0,
                 speed: 1.0,
-                loop_clip: true,
+                loop_clip: is_first,
                 upper_body: false,
                 secondary: false,
                 blend_in: 0.25,
@@ -561,46 +1006,113 @@ fn mrf_dto(name: String, bytes: &[u8], dict_name: Option<String>) -> Result<MrfI
                 easing: "linear".into(),
                 pose_scale: 1.0,
                 duration: 1.0,
+                node_kind: Some(if is_first { "motiontree" } else { "state" }.into()),
+                leaf_info,
+                raw_hash: Some(format!("0x{:08x}", node.name_hash)),
+                parent_id: None,
             });
+            // Add decoded leaf motion node as a connected child node!
+            if let (Some(lkind), Some(lhash)) = (node.leaf_type_name, node.leaf_name_hash) {
+                let llabel = mrf_label(lhash, &extra_names);
+                let lid = alloc_id(format!("{lkind}_{llabel}"), &mut used_ids);
+                graph.states.push(AnimStateDto {
+                    id: lid.clone(),
+                    label: llabel.clone(),
+                    clip: llabel,
+                    dict: dict.clone(),
+                    x: 360.0,
+                    y: 120.0,
+                    speed: 1.0,
+                    loop_clip: false,
+                    upper_body: false,
+                    secondary: false,
+                    blend_in: 0.25,
+                    blend_out: 0.25,
+                    easing: "linear".into(),
+                    pose_scale: 1.0,
+                    duration: 1.0,
+                    node_kind: Some("leaf".into()),
+                    leaf_info: Some(lkind.to_string()),
+                    raw_hash: Some(format!("0x{lhash:08x}")),
+                    parent_id: Some(root_id.clone()),
+                });
+                graph.transitions.push(AnimTransitionDto {
+                    id: format!("t{}", graph.transitions.len() + 1),
+                    from: root_id.clone(),
+                    to: lid,
+                    event: String::new(),
+                    guards: Vec::new(),
+                    blend_time: 0.0,
+                    priority: 0.0,
+                    exit_time: None,
+                    interruptible: true,
+                });
+            }
+            // Add decoded record binding slots (up to 8) connected to the MotionTree.
+            for &rhash in node.record_hashes.iter().take(8) {
+                let rlabel = mrf_label(rhash, &extra_names);
+                let rid = alloc_id(rlabel.clone(), &mut used_ids);
+                graph.states.push(AnimStateDto {
+                    id: rid.clone(),
+                    label: rlabel.clone(),
+                    clip: rlabel,
+                    dict: dict.clone(),
+                    x: 360.0,
+                    y: 260.0,
+                    speed: 1.0,
+                    loop_clip: false,
+                    upper_body: false,
+                    secondary: false,
+                    blend_in: 0.25,
+                    blend_out: 0.25,
+                    easing: "linear".into(),
+                    pose_scale: 1.0,
+                    duration: 1.0,
+                    node_kind: Some("record".into()),
+                    leaf_info: Some("MotionTree Binding".into()),
+                    raw_hash: Some(format!("0x{rhash:08x}")),
+                    parent_id: Some(root_id.clone()),
+                });
+                graph.transitions.push(AnimTransitionDto {
+                    id: format!("t{}", graph.transitions.len() + 1),
+                    from: root_id.clone(),
+                    to: rid,
+                    event: String::new(),
+                    guards: Vec::new(),
+                    blend_time: 0.0,
+                    priority: 0.0,
+                    exit_time: None,
+                    interruptible: true,
+                });
+            }
         }
         if let Some(first) = graph.states.first() {
             graph.default_state = first.id.clone();
         }
-        for i in 1..graph.states.len() {
-            graph.transitions.push(AnimTransitionDto {
-                id: format!("t{i}"),
-                from: graph.states[i - 1].id.clone(),
-                to: graph.states[i].id.clone(),
-                event: String::new(),
-                guards: Vec::new(),
-                blend_time: 0.25,
-                priority: 0.0,
-                exit_time: None,
-                interruptible: true,
-            });
-        }
     }
+
+    layout_graph(&mut graph);
+
     let summary = if parsed.machines.is_empty() {
         format!(
-            "MoVE v19 blend network: {} nodes ({} containers), {} signals.",
-            parsed.node_count,
+            "MoVE v19 blend network: {} nodes, {} signals, {} links.",
             graph.states.len(),
-            parsed.signals.len()
+            graph.signals.len(),
+            graph.transitions.len()
         )
     } else {
         format!(
-            "MoVE v19: {} nodes, {} machines, {} signals, {} states, {} transitions.",
-            parsed.node_count,
-            parsed.machines.len(),
-            parsed.signals.len(),
+            "MoVE v19: {} nodes ({} machines), {} signals, {} transitions.",
             graph.states.len(),
+            parsed.machines.len(),
+            graph.signals.len(),
             graph.transitions.len()
         )
     };
     Ok(MrfInspectDto {
         name,
         valid: true,
-        node_count: parsed.node_count,
+        node_count: parsed.node_count.max(graph.states.len()),
         transition_count: graph.transitions.len(),
         parameter_count: graph.signals.len(),
         report_summary: summary,
@@ -1926,5 +2438,59 @@ mod tests {
             asset_page(&index, Some("mrf"), Some("idle"), 0, 20).unwrap();
         }
         eprintln!("cached filters average: {:?}", started.elapsed() / 100);
+    }
+
+    #[test]
+    fn real_mrf_networks_decode_states_signals_and_transitions_when_installed() {
+        let game = Path::new(r"F:\gta6\GTA6.Xbox.v1.0.2.1-CYBERLEEK");
+        if !game.join("anim.rpf").is_file() {
+            return;
+        }
+        let state = StudioState::new();
+        *state.game_override.lock().unwrap() = Some(game.to_path_buf());
+        let session = v3::session(&state, game).unwrap();
+        let mut entries = Vec::new();
+        scan_archive(
+            &session,
+            &[game.join("anim.rpf").to_string_lossy().into_owned()],
+            "anim.rpf",
+            0,
+            &mut entries,
+        )
+        .unwrap();
+        let by_name: HashMap<String, &AnimAssetItem> = entries
+            .iter()
+            .filter(|e| e.ext == "mrf")
+            .map(|e| (e.name.to_ascii_lowercase(), e))
+            .collect();
+        for (target, min_states, min_trans, min_sigs) in [
+            ("sprinkler.mrf", 3usize, 3usize, 2usize),
+            ("weapon.mrf", 6, 5, 8),
+            ("vehicle.mrf", 4, 2, 5),
+            ("jumping.mrf", 2, 1, 0),
+            ("falling.mrf", 2, 1, 0),
+        ] {
+            let item = by_name.get(target).expect("missing stock mrf");
+            let (name, bytes) =
+                rpf_bytes(&state, &item.archive_chain, item.entry_index, "mrf").unwrap();
+            let dto = mrf_dto(name, &bytes, None).unwrap();
+            eprintln!("DECODED {target}: {}", dto.report_summary);
+            assert!(dto.valid, "{target}");
+            assert!(
+                dto.graph.states.len() >= min_states,
+                "{target}: got {} states, expected >= {min_states}",
+                dto.graph.states.len()
+            );
+            assert!(
+                dto.graph.transitions.len() >= min_trans,
+                "{target}: got {} transitions, expected >= {min_trans}",
+                dto.graph.transitions.len()
+            );
+            assert!(
+                dto.graph.signals.len() >= min_sigs,
+                "{target}: got {} signals, expected >= {min_sigs}",
+                dto.graph.signals.len()
+            );
+        }
     }
 }
